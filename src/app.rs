@@ -438,6 +438,12 @@ impl App {
             if std::env::var_os("LABELDESK_SHOT_SHEET").is_some() {
                 app.shot_sheet();
             }
+            if std::env::var_os("LABELDESK_SHOT_PIPELINE").is_some() {
+                if app.review.is_some() {
+                    app.exit_review();
+                }
+                app.pipeline.open = true;
+            }
             return app;
         }
         let target = open.or_else(|| app.settings.recent.first().cloned().filter(|p| p.join("project.json").exists()));
@@ -915,11 +921,22 @@ impl App {
         while let Ok(ev) = self.worker.rx.try_recv() {
             match ev {
                 ai::Event::ModelReady(m) => {
+                    let mut moved = None;
                     if let Some(s) = self.store.as_mut() {
-                        if s.manifest.config.model.pinned.is_none() {
-                            s.manifest.config.model.pinned = Some(m.clone());
+                        let pin = &mut s.manifest.config.model.pinned;
+                        // the pinned copy left the cache: the worker used the cached one, which
+                        // becomes the project's pin (and the person is told)
+                        if let Some(p) = pin.as_ref().filter(|p| p.revision != m.revision || p.version != m.version) {
+                            let cands = crate::ocr::find_candidates();
+                            moved = crate::ocr::resolve_pin(&cands, Some(p)).1.filter(|_| !cands.is_empty());
+                        }
+                        if pin.is_none() || moved.is_some() {
+                            *pin = Some(m.clone());
                             s.manifest_dirty = true;
                         }
+                    }
+                    if let Some(note) = moved {
+                        self.flash(note, ctx);
                     }
                     self.model = ModelStatus::Ready(m);
                 }

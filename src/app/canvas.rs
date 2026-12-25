@@ -989,6 +989,9 @@ impl App {
         // see (or belong to the selection), name tags where they fit. Nothing is copied per frame.
         let cfg = self.cfg();
         let view = rect.expand(40.0);
+        // masking the text alone: no other label is drawn over the virtual picture
+        let isolating = self.mask_painting() && self.masks.dim;
+        let mask_target = self.mask_target();
         {
             let page = self.cur().unwrap();
             let crowded = page.annotations.len() > 300;
@@ -1010,6 +1013,7 @@ impl App {
                 .annotations
                 .iter()
                 .filter(|a| self.visible(a))
+                .filter(|a| !isolating || Some(&a.id) == mask_target.as_ref())
                 .filter_map(|a| {
                     let (lo, hi) = a.geometry.bounds();
                     let sr = Rect::from_two_pos(xf.s(lo), xf.s(hi));

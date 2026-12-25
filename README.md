@@ -47,23 +47,29 @@ ONNX Runtime, or on any graphics card with a Vulkan driver through ncnn.
   legibility, uncertainty, origin, models differ, text check doubts, model sure below a score…),
   then select, hide, review or edit the results in bulk.
   Ctrl+click pages in the page list for bulk page actions.
-- **Instance masks**: the **Mask tool** (W) paints one label's mask on the page: brush (B),
-  eraser (E), fill a letter or the inside of a balloon in one click (G), lasso (L) and box (M);
-  right-drag or Alt removes, [ ] change the brush size, 1–4 pick the kind of mask (text pixels,
-  shape area, what covers the text, text area). A floating bar shows the label, the tools and
-  **Masks are right, next** (Enter); N / Shift+N walk through the labels. The Mask tab lists the
-  page's labels by mask state (to check, no mask, done) and makes masks in bulk: **Find masks**
-  with Hayai segmentation (this page, the selection or every page, optionally adding labels for
-  what nobody drew yet), or text pixels from the picture for every text label. The last review
-  pass, Masks, uses the same tools.
+- **Instance masks** come last, once everything else is annotated, and only for the text:
+  lines, words, and text regions without lines (balloons and panels get none). The **Mask tool**
+  (W) paints one text label's mask on a virtual picture of that label alone: everything outside
+  its shape is hidden, other labels are not drawn, and nothing outside the shape is kept in its
+  mask. Brush (B), eraser (E), fill a letter in one click (G), lasso (L) and box (M); right-drag
+  or Alt removes, [ ] change the brush size, 1–3 pick the kind of mask (text pixels, what covers
+  the text, text area). A floating bar shows the label, the tools and **Masks are right, next**
+  (Enter); N / Shift+N walk through the labels. The Mask tab lists the page's text labels by mask
+  state (to check, no mask, done) and makes masks in bulk: text pixels from Hayai segmentation
+  (this page, the selection or every page) or from the picture. The last review pass, Masks,
+  goes through every text label with the same tools.
 - **Focus**: H hides the selection (Shift+H shows it again); View → Highlight problems outlines
   labels with validation problems; F8 jumps to the next one.
 - **Pre-annotation** (AI pre-annotate button, Ctrl+R, or AI → Pre-annotate every page not done
-  yet): runs the local models in order, page by page, in the background — layout (Hayai; else
-  Koharu layout; else AnimeText), reading (charspot reads each text region's crop: its lines,
-  inferred from the character boxes and their reading order, their text and one box per
-  character with a score), a second reading by PP-OCR, then the reading order. PP-OCR, less
-  accurate, never writes the text: its reading is only compared and offered. The AI menu shows which model each step will use and lets you switch steps off. The
+  yet) runs a pipeline you choose, page by page, in the background. **AI → Pipeline…** (or ⚙
+  next to the button) sets which model finds each kind of label — panels, balloons, text
+  regions and sound effects separately (Hayai for all four by default; AnimeText can find the
+  text regions instead; any of them can be switched off, e.g. Hayai for panels only) — and
+  which steps follow: charspot reading each text region's crop (lines inferred from the
+  character boxes and their reading order, their text and one box per character with a
+  score), fitting the boxes to the ink, a second reading by PP-OCR, the reading order, and the
+  optional text check. Each row says whether its model is ready here. PP-OCR, less accurate,
+  never writes the text: its reading is only compared and offered. No masks are made here. The
   top bar shows the progress and a Stop button.
 - **Second readings**: each line is read by two independent models. Where they agree, a green
   “reads the same” shows in Review Mode and on the sheet; where they differ, the other reading
@@ -155,10 +161,9 @@ hf download deepghs/AnimeText_yolo             # text blocks
 hf download muscgab/manga-ocr-charspot-base model.onnx config.json vocab.json
                                                # the main reader: lines, characters with boxes and scores (Apache-2.0)
                                                # (add model_fast.onnx for the faster file)
-hf download mayocream/koharu-layout-highres    # panels, balloons, text, sound effects
 hf download mayocream/koharu-text-sam-ts-l     # text masks
 hf download JustANormalTinkerer/hayai-yolo26m-segmentation-better
-                                               # instance masks: panels, balloons, text, sound effects
+                                               # panels, balloons, text regions, sound effects; text masks
 hf download muscgab/modernbert-large-japanese-manga-char model.safetensors config.json vocab.txt rtd_head.safetensors
                                                # optional text check (850 MB, Apache-2.0)
 ```
@@ -185,27 +190,32 @@ are tested in a separate process first and refused instead of stopping the app).
 | PP-OCRv6 manga (second reader) | its ONNX files | — |
 | AnimeText YOLO (n/s/m/l/x) | its ONNX files | convert to ncnn |
 | manga-ocr-charspot-base | `model.onnx` (177 MB), or `model_fast.onnx` (about 1.5× faster on processors without VNNI, slightly less accurate on hard text; choose in the Models window) | not possible (decoding inside the graph); well under a second per region on a processor |
-| Koharu layout | **Convert to ONNX** first | then convert to ncnn |
 | Koharu text masks | **Convert to ONNX** first | then convert to ncnn |
 | Hayai segmentation (YOLO26m) | its ONNX file (95 MB), about 3 s per page on a processor | convert to ncnn |
 | Text check (ModernBERT manga characters) | **Convert to ONNX** first (about 1.5 minutes, 1.8 GB); then 0.2–1.5 s per balloon on a processor | not needed (it reads text, not pictures) |
 
 Hayai segmentation looks at the whole page (letterboxed to 1024×1024) and returns every panel,
-balloon, text block and sound effect with its own pixel mask. Panels and balloons take the mask
-of the instance that best matches their box (role `area`); lines, words and regions take the text
-and sound-effect pixels inside their own outline (role `ink`). With "also add labels", what has
-no label yet is proposed as a panel, balloon, text region or sound effect, with its mask. All of
-it is a proposal, one undo step per page; masks a person drew, checked or declined are never
+balloon, text block and sound effect with its own pixel mask. In the pipeline it proposes the
+kinds of label it is chosen for, without masks. At the end, it gives text labels their text
+pixels (role `ink`): the text and sound-effect pixels inside each label's own shape. All of it
+is a proposal, one undo step per page; masks a person drew, checked or declined are never
 replaced. Its licence: the model card says "other", and it was exported with Ultralytics
 (AGPL-3.0), so check both before using it commercially.
 
-The Koharu models ship as PyTorch weights only. **Convert to ONNX** needs Python 3.10+ once:
-LabelDesk makes a private environment in its data folder (PyTorch processor build and the
-model's own code: RF-DETR 1.7.0 or Hi-SAM at a fixed commit, about 1 GB on disk) and runs
+**Advanced settings** (under each model in AI → Models…): AnimeText's score threshold and
+overlap (IoU) for merging boxes; Hayai's score threshold, one per class if you like (panels,
+balloons, text, sound effects), overlap, mask threshold and most instances per page;
+charspot's least character score and how far sideways a character must jump to start a new
+line; PP-OCR's language model (on/off, weight, beam width); the text masks' pixel threshold;
+the text check's doubt thresholds. Each has a “Back to the defaults” button, and every run
+records the values it used.
+
+The Koharu text mask model ships as PyTorch weights only. **Convert to ONNX** needs Python
+3.10+ once: LabelDesk uses the Python environment set in the Models window (PyTorch processor
+build and Hi-SAM's code at a fixed commit, about 1 GB on disk) and runs
 `convert/export_koharu.py`, which computes attention in slices so the exported model needs a
-fraction of the memory. The layout model can be converted for 1920 px (its own size), 1536,
-1152 or 960 px; smaller is faster and lighter but misses more small text. Each conversion
-writes `conversion.json` (sources with SHA-256, tools, outputs) next to its result.
+fraction of the memory. Each conversion writes `conversion.json` (sources with SHA-256, tools,
+outputs) next to its result.
 
 The text check model also ships as safetensors only. Its converter (`convert/export_modernbert.py`)
 writes the network out in plain PyTorch, so it needs only PyTorch, safetensors and onnx in the
@@ -220,19 +230,22 @@ Data folder: `~/.local/share/labeldesk` (Linux), `%LOCALAPPDATA%\LabelDesk` (Win
 
 From the command line: `labeldesk --install onnxruntime|ncnn|pnnx`,
 `labeldesk --download <repo> [file…]`,
-`labeldesk --convert animetext|layout|textmask|hayai|textcheck [onnx|ncnn]`,
-`labeldesk --try-model animetext|charspot|layout|textmask|hayai picture.png [onnx|ncnn-gpu|ncnn-cpu]`,
+`labeldesk --convert animetext|textmask|hayai|textcheck [onnx|ncnn]`,
+`labeldesk --try-model animetext|charspot|textmask|hayai picture.png [onnx|ncnn-gpu|ncnn-cpu]`,
 `labeldesk --check-text <line> [line…]` (the text check on the lines of one text).
 
 The PP-OCR version a project uses is pinned in its settings; newer cached versions are offered
-but never switched silently.
+but not switched to on their own. When the pinned copy has left the cache (for example after
+the repository was re-uploaded), the cached copy of the same version is used instead (else the
+newest), the project's pin follows, and a message says so; each run records which one read.
 
 ## Using it
 
 1. **File → New project…** (or open the sample project from the welcome screen), then
    **Import…** pictures. Each picture becomes a page.
-2. **AI pre-annotate** (this page) or **AI on all pages**: the local models propose everything
-   in the background while you work.
+2. Choose what the models do in **AI → Pipeline…** (once), then **AI pre-annotate** (this page)
+   or **AI on all pages**: the local models propose everything in the background while you
+   work.
 3. Press **F7** for the transcription sheet: check the ticked lines against their pictures, fix
    or untick the rest, confirm. Repeat page by page (◀ ▶ in the sheet). With the text check
    model converted, press **Check the text** first: its doubts are marked in red.
@@ -240,8 +253,10 @@ but never switched silently.
 5. Press **F6** for Review Mode: choose the passes and the pages, press Enter. Enter confirms a
    step and moves on, ↓/↑ skip and go back, PgDn jumps to the next pass, Esc leaves (and you
    resume later where you stopped).
-6. **Review → Track this project with Git** to commit each page when its review is complete.
-7. **File → Create dataset release…** to export a dataset.
+6. Once everything else is annotated, the masks: the Masks review pass (or the Mask tab) goes
+   through every text label on a picture of that label alone.
+7. **Review → Track this project with Git** to commit each page when its review is complete.
+8. **File → Create dataset release…** to export a dataset.
 
 All shortcuts are listed (and can be changed) in **Help → Keyboard shortcuts**.
 

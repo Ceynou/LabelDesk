@@ -27,6 +27,7 @@ impl App {
         self.progress_dialog(ctx);
         self.find_dialog(ctx);
         self.sheet_window(ctx);
+        self.pipeline_window(ctx);
     }
 
     fn new_project_dialog(&mut self, ctx: &egui::Context) {
@@ -273,9 +274,15 @@ impl App {
             ui.heading("Model");
             ui.checkbox(&mut cfg.model.enabled, "Use AI pre-annotation in this project");
             ui.checkbox(&mut cfg.model.auto_run_on_import, "Run it automatically on imported pages");
+            let cands = crate::ocr::find_candidates();
             match &cfg.model.pinned {
                 Some(m) => {
-                    ui.label(RichText::new(format!("Pinned: {} {} (revision {})", m.name, m.version, &m.revision[..10.min(m.revision.len())])).monospace().size(11.0));
+                    ui.label(RichText::new(format!("Second reader (PP-OCR) pinned: {} {} (revision {})", m.name, m.version, &m.revision[..10.min(m.revision.len())])).monospace().size(11.0));
+                    if !cands.is_empty() {
+                        if let (c, Some(_)) = crate::ocr::resolve_pin(&cands, Some(m)) {
+                            ui.label(RichText::new(format!("This revision is no longer in your Hugging Face cache: the next second reading uses {} (revision {}) and pins it. Nothing else changes.", c.version_str(), &c.revision[..8.min(c.revision.len())])).color(WARN).size(11.5));
+                        }
+                    }
                     for a in &m.artifacts {
                         ui.label(RichText::new(format!("{} {} sha256 {}…", a.role, a.file, &a.sha256[..12])).monospace().color(MUTED).size(10.0));
                     }
@@ -284,7 +291,6 @@ impl App {
                     ui.label(RichText::new("Not pinned yet: the newest cached version (v0.2 or higher) is pinned on first use.").color(MUTED));
                 }
             }
-            let cands = crate::ocr::find_candidates();
             ui.horizontal_wrapped(|ui| {
                 ui.label("Cached versions:");
                 if cands.is_empty() {

@@ -56,7 +56,7 @@ impl MaskTool {
         match self {
             MaskTool::Brush => "Drag to paint. Right-drag or Alt+drag erases. Shift+click draws a straight line from the end of the last stroke.",
             MaskTool::Eraser => "Drag to erase. Right-drag or Alt+drag paints.",
-            MaskTool::Fill => "Click a letter to fill its whole stroke, or the paper inside a balloon to fill up to its outline. Right-click or Alt+click removes.",
+            MaskTool::Fill => "Click a letter to fill its whole stroke. Right-click or Alt+click removes.",
             MaskTool::Lasso => "Draw around an area to fill it. Right-drag or Alt+drag removes it.",
             MaskTool::Rect => "Drag a rectangle to fill it. Right-drag or Alt+drag removes it.",
         }
@@ -204,9 +204,12 @@ impl Default for MaskUi {
     }
 }
 
+/// What hides the page outside the label being masked.
+const ISOLATE: Color32 = Color32::from_rgb(46, 48, 54);
+
 impl App {
     /// The label masks are edited for: the reviewed label in the Masks pass, else the selection
-    /// (with the Mask tool or the Mask tab).
+    /// (with the Mask tool or the Mask tab). Only text takes masks.
     pub fn mask_target(&self) -> Option<String> {
         let id = if self.review_pass() == Some(Pass::Masks) {
             self.review_target()
@@ -215,7 +218,8 @@ impl App {
         } else {
             None
         }?;
-        self.ann(&id).filter(|a| a.level != Level::Page).map(|a| a.id.clone())
+        let page = self.cur()?;
+        page.get(&id).filter(|a| crate::assist::takes_masks(page, a)).map(|a| a.id.clone())
     }
 
     /// The pointer paints on the page (Mask tool, or the Masks review pass).
@@ -269,7 +273,12 @@ impl App {
 
     /// Save the buffer as the label's mask (one undo step). An empty buffer removes the mask.
     pub fn save_mask_edit(&mut self) {
+        // only the text is masked: nothing outside the label's own shape is kept
+        let label = self.masks.edit.as_ref().and_then(|e| self.ann(&e.id).cloned());
         let Some(e) = self.masks.edit.as_mut() else { return };
+        if let Some(a) = &label {
+            e.buf.clip_to(a);
+        }
         e.stroking = false;
         e.last = None;
         let (id, role) = (e.id.clone(), e.role.clone());
@@ -408,11 +417,11 @@ impl App {
         });
     }
 
-    /// The labels the Mask tab lists, in a steady order: panels, balloons, regions, lines,
-    /// words, each from top to bottom.
+    /// The labels the Mask tab lists (the text: lines, words, regions without lines), in a steady
+    /// order: by level, each from top to bottom.
     pub fn mask_list(&self) -> Vec<(String, Level, MaskState)> {
         let Some(p) = self.cur() else { return Vec::new() };
-        let mut v: Vec<(&Annotation, MaskState)> = p.annotations.iter().filter(|a| !matches!(a.level, Level::Page | Level::Char) && self.visible(a)).map(|a| (a, MaskState::of(a))).filter(|(_, s)| self.masks.filter.keeps(*s)).collect();
+        let mut v: Vec<(&Annotation, MaskState)> = p.annotations.iter().filter(|a| crate::assist::takes_masks(p, a) && self.visible(a)).map(|a| (a, MaskState::of(a))).filter(|(_, s)| self.masks.filter.keeps(*s)).collect();
         v.sort_by(|(a, _), (b, _)| {
             let (pa, pb) = (a.geometry.bounds().0, b.geometry.bounds().0);
             a.level.cmp(&b.level).then(pa[1].total_cmp(&pb[1])).then(pa[0].total_cmp(&pb[0]))
@@ -559,23 +568,28 @@ impl App {
         let to = |p: [u32; 2]| img_rect.min + vec2(p[0] as f32 * s, p[1] as f32 * s);
         let tof = |p: P| img_rect.min + vec2(p[0] as f32 * s, p[1] as f32 * s);
         let painting = self.mask_painting();
-        // darken the page around the label so its pixels stand out
-        if painting && self.masks.dim {
-            if let Some(a) = target.as_ref().and_then(|id| self.ann(id)) {
+        // a virtual picture of the text alone: everything outside the label's own shape is hidden
+        let isolate = painting && self.masks.dim;
+        if isolate {
+            if let Some(a) = target.as_ref().and_then(|id| self.ann(id)).cloned() {
                 let (lo, hi) = a.geometry.bounds();
-                let pad = 6.0 / s.max(0.01) as f64;
-                let r = Rect::from_min_max(tof([lo[0] - pad, lo[1] - pad]), tof([hi[0] + pad, hi[1] + pad])).intersect(img_rect);
-                let shade = Color32::from_black_alpha(120);
-                painter.rect_filled(Rect::from_min_max(img_rect.min, pos2(img_rect.max.x, r.min.y)), 0.0, shade);
-                painter.rect_filled(Rect::from_min_max(pos2(img_rect.min.x, r.max.y), img_rect.max), 0.0, shade);
-                painter.rect_filled(Rect::from_min_max(pos2(img_rect.min.x, r.min.y), pos2(r.min.x, r.max.y)), 0.0, shade);
-                painter.rect_filled(Rect::from_min_max(pos2(r.max.x, r.min.y), pos2(img_rect.max.x, r.max.y)), 0.0, shade);
+                let r = Rect::from_min_max(tof(lo), tof(hi)).intersect(img_rect);
+                painter.rect_filled(Rect::from_min_max(img_rect.min, pos2(img_rect.max.x, r.min.y)), 0.0, ISOLATE);
+                painter.rect_filled(Rect::from_min_max(pos2(img_rect.min.x, r.max.y), img_rect.max), 0.0, ISOLATE);
+                painter.rect_filled(Rect::from_min_max(pos2(img_rect.min.x, r.min.y), pos2(r.min.x, r.max.y)), 0.0, ISOLATE);
+                painter.rect_filled(Rect::from_min_max(pos2(r.max.x, r.min.y), pos2(img_rect.max.x, r.max.y)), 0.0, ISOLATE);
+                // inside its box but outside its shape (tilted boxes, polygons)
+                if !matches!(a.geometry, Geometry::Box { rotation_deg, .. } if rotation_deg == 0.0) {
+                    if let Some((t, b)) = self.isolate_texture(ctx, &a) {
+                        painter.image(t.id(), Rect::from_min_max(tof([b[0] as f64, b[1] as f64]), tof([b[2] as f64, b[3] as f64])), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                }
             }
         }
         let tint = Color32::WHITE.gamma_multiply(self.masks.opacity.clamp(0.05, 1.0));
         let list: Vec<(String, MaskRef)> = self
             .cur()
-            .map(|p| p.annotations.iter().filter(|a| self.masks.show_all || Some(&a.id) == target.as_ref()).filter(|a| self.visible(a)).flat_map(|a| a.masks.iter().map(move |m| (a.id.clone(), m.clone()))).collect())
+            .map(|p| p.annotations.iter().filter(|a| (self.masks.show_all && !isolate) || Some(&a.id) == target.as_ref()).filter(|a| self.visible(a)).flat_map(|a| a.masks.iter().map(move |m| (a.id.clone(), m.clone()))).collect())
             .unwrap_or_default();
         let editing = self.masks.edit.as_ref().map(|e| (e.id.clone(), e.role.clone()));
         for (id, m) in list {
@@ -640,6 +654,36 @@ impl App {
         }
     }
 
+    /// The cover for a label's box outside its shape: opaque where the shape is not,
+    /// transparent where it is. Returns it with the box it covers (page pixels).
+    fn isolate_texture(&mut self, ctx: &egui::Context, a: &Annotation) -> Option<(TextureHandle, [u32; 4])> {
+        let (lo, hi) = a.geometry.bounds();
+        let b = [lo[0].floor().max(0.0) as u32, lo[1].floor().max(0.0) as u32, hi[0].ceil().max(0.0) as u32, hi[1].ceil().max(0.0) as u32];
+        let (w, h) = (b[2].saturating_sub(b[0]), b[3].saturating_sub(b[1]));
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let key = format!("iso:{}:{:?}", a.id, a.geometry);
+        if let Some(t) = self.masks.textures.get(&key) {
+            return Some((t.clone(), b));
+        }
+        // at most about 1500 px on the long side: the edge stays sharp enough at any zoom
+        let step = ((w.max(h) as f64 / 1500.0).ceil() as u32).max(1);
+        let (tw, th) = (w.div_ceil(step), h.div_ceil(step));
+        let mut img = egui::ColorImage::new([tw as usize, th as usize], vec![Color32::TRANSPARENT; (tw * th) as usize]);
+        for y in 0..th {
+            for x in 0..tw {
+                let p = [(b[0] + x * step) as f64 + step as f64 / 2.0, (b[1] + y * step) as f64 + step as f64 / 2.0];
+                if !a.geometry.contains(p, 0.0) {
+                    img.pixels[(y * tw + x) as usize] = ISOLATE;
+                }
+            }
+        }
+        let t = ctx.load_texture(format!("isolate-{key}"), img, TextureOptions::NEAREST);
+        self.masks.textures.insert(key, t.clone());
+        Some((t, b))
+    }
+
     fn mask_texture_of(&mut self, ctx: &egui::Context, m: &MaskRef) -> Option<TextureHandle> {
         let key = format!("{}:{}", m.role, m.path);
         if let Some(t) = self.masks.textures.get(&key) {
@@ -669,7 +713,7 @@ impl App {
         };
         // a coloured dot says which colour each kind is drawn in; the name stays readable
         let roles = |app: &mut App, ui: &mut Ui| {
-            for (k, (role, name, col)) in masks::ROLES.iter().enumerate() {
+            for (k, (role, name, col)) in masks::text_roles().enumerate() {
                 let has = a.as_ref().is_some_and(|a| a.masks.iter().any(|m| m.role == *role));
                 let selected = app.masks.role == *role;
                 let mut job = egui::text::LayoutJob::default();
@@ -815,7 +859,7 @@ impl App {
         match op {
             Some("model") => {
                 let ctx = ui.ctx().clone();
-                self.masks_from_model(Some(vec![id.clone()]), false, &ctx);
+                self.masks_from_model(Some(vec![id.clone()]), &ctx);
             }
             Some("picture") => self.mask_from_picture(),
             Some("page") => self.mask_from_page_mask(),
@@ -848,7 +892,7 @@ impl App {
         let id = crate::zoo::ZooId::HayaiSeg;
         let ready = self.models_ui.ready(id, &self.settings.models);
         ui.label(RichText::new("Find masks").strong());
-        ui.label(RichText::new(format!("{} finds panels, balloons, text and sound effects, each with its own mask, and fits them to your labels.", id.name())).color(MUTED).size(11.0));
+        ui.label(RichText::new(format!("{} marks the text and sound-effect pixels; each text label takes those inside its own shape. Best done once everything else is annotated.", id.name())).color(MUTED).size(11.0));
         if let Err(e) = &ready {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Not ready: {e}")).color(WARN).size(11.0));
@@ -870,20 +914,17 @@ impl App {
         let free = self.model_masks.busy == 0 && ready.is_ok();
         let nsel = self.selection.len();
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(free, egui::Button::new("On this page")).on_hover_text("Every label of this page gets a mask where the model found one").clicked() {
-                let p = self.model_masks.propose;
-                self.masks_from_model(None, p, &ctx);
+            if ui.add_enabled(free, egui::Button::new("On this page")).on_hover_text("Every text label of this page gets its text pixels where the model found some").clicked() {
+                self.masks_from_model(None, &ctx);
             }
             if ui.add_enabled(free && nsel > 0, egui::Button::new(format!("For the {nsel} selected"))).clicked() {
                 let ids = self.selection.clone();
-                self.masks_from_model(Some(ids), false, &ctx);
+                self.masks_from_model(Some(ids), &ctx);
             }
             if ui.add_enabled(free, egui::Button::new("On every page")).on_hover_text("Each page is one undo step").clicked() {
-                let p = self.model_masks.propose;
-                self.masks_from_model_all(p, &ctx);
+                self.masks_from_model_all(&ctx);
             }
         });
-        ui.checkbox(&mut self.model_masks.propose, "Also add labels for what nobody drew yet").on_hover_text("Panels, balloons, text regions and sound effects the model found where there is no label: added as proposals with their masks");
         if ui.button("Text pixels from the picture for every text label").on_hover_text("No model needed: the ink inside each line (or region without lines) that has no mask yet, as proposals").clicked() {
             self.masks_from_picture_page(&ctx);
         }
@@ -898,7 +939,7 @@ impl App {
                 self.set_tool(if on { Tool::Select } else { Tool::Mask });
             }
         });
-        ui.label(RichText::new("Instance masks mark, for one label, which pixels are its text, its area, or what covers it. They are saved as small pictures in the project's masks folder.").color(MUTED).size(11.0));
+        ui.label(RichText::new("Instance masks mark, for one text label (line, word, or region without lines), which of its pixels are text or what covers it. Best done last, once everything else is annotated; while you paint, only the label itself shows. They are saved as small pictures in the project's masks folder.").color(MUTED).size(11.0));
         ui.separator();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -947,8 +988,8 @@ impl App {
         ui.separator();
         ui.label(RichText::new("Display").strong());
         ui.checkbox(&mut self.masks.show_all, "Show every label's masks");
-        ui.checkbox(&mut self.masks.dim, "Darken the page around the label being masked");
-        ui.checkbox(&mut self.masks.auto_role, "Pick the usual kind of mask for each label").on_hover_text("Text pixels for text labels; the shape's area for balloons and panels");
+        ui.checkbox(&mut self.masks.dim, "Show only the text being masked").on_hover_text("A virtual picture of the label alone: everything outside its shape is hidden while you paint, and nothing outside it is kept in its mask");
+        ui.checkbox(&mut self.masks.auto_role, "Pick the usual kind of mask for each label").on_hover_text("Text pixels, unless the label already has another kind");
         ui.add(egui::Slider::new(&mut self.masks.opacity, 0.1..=1.0).text("Opacity").max_decimals(2));
     }
 
@@ -970,7 +1011,7 @@ impl App {
     }
 
     /// Keys while masking: [ ] brush size everywhere; with the Mask tool also the tools
-    /// (B E G L M), X brush ↔ eraser, 1–4 kind of mask, N / Shift+N next / previous label,
+    /// (B E G L M), X brush ↔ eraser, 1–3 kind of mask, N / Shift+N next / previous label,
     /// Enter right-and-next, Esc to drop a lasso or leave the tool.
     pub fn mask_keys(&mut self, ctx: &egui::Context) {
         let tool = self.tool == Tool::Mask && self.review.is_none();
@@ -992,9 +1033,9 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::X)) {
                 self.masks.sub = if self.masks.sub == MaskTool::Brush { MaskTool::Eraser } else { MaskTool::Brush };
             }
-            for (k, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4].into_iter().enumerate() {
+            for (k, key) in [Key::Num1, Key::Num2, Key::Num3].into_iter().enumerate() {
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
-                    self.masks.role = masks::ROLES[k].0.to_string();
+                    self.masks.role = masks::TEXT_ROLES[k].to_string();
                 }
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::N)) {

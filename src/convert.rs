@@ -1,9 +1,9 @@
 //! Converting models so LabelDesk can run them.
 //!
-//! * **PyTorch → ONNX** (Koharu layout and text masks, which ship as safetensors only): LabelDesk
-//!   makes a private Python environment in its data folder, installs PyTorch (processor build)
-//!   and the model's own code (RF-DETR 1.7.0, or Hi-SAM at a fixed commit), and runs
-//!   `convert/export_koharu.py`. The system Python is never changed.
+//! * **PyTorch → ONNX** (Koharu text masks and the text check model, which ship as safetensors
+//!   only): in the Python environment set in the Models window, LabelDesk installs PyTorch
+//!   (processor build) and what the exporter needs (Hi-SAM's code at a fixed commit for the text
+//!   masks), and runs `convert/export_koharu.py` or `convert/export_modernbert.py`.
 //! * **ONNX → ncnn** with pnnx, for the graphics card.
 //!
 //! A conversion runs in the background and writes a log; when it ends, `conversion.json` next to
@@ -19,7 +19,6 @@ use crate::zoo::{self, ZooId};
 
 pub const EXPORT_SCRIPT: &str = include_str!("../convert/export_koharu.py");
 pub const EXPORT_BERT: &str = include_str!("../convert/export_modernbert.py");
-pub const RFDETR_VERSION: &str = "1.7.0";
 pub const HISAM_COMMIT: &str = "69009434d4dba5541f228d8f5acb0754c333d417";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,15 +240,7 @@ fn ensure_python(id: ZooId, o: &zoo::Options, state: &Mutex<State>, cancel: &std
         run(state, cancel, pip(&["torch", "torchvision", "--index-url", CPU]), "Installing PyTorch (processor build, about 300 MB)")?;
     }
     let mut extra: Vec<&str> = vec!["safetensors", "onnx", "numpy", "pillow", "--extra-index-url", CPU];
-    let rf = format!("rfdetr=={RFDETR_VERSION}");
-    match id {
-        ZooId::KoharuLayout => {
-            if !have("rfdetr") {
-                extra.insert(0, &rf);
-            }
-        }
-        _ => extra.insert(0, "einops"),
-    }
+    extra.insert(0, "einops");
     run(state, cancel, pip(&extra), "Installing the model's code")?;
     // a package may have pulled a torchvision built for another PyTorch: put the matching one back
     if !have("torch, torchvision; torchvision.ops.nms(torch.zeros(1, 4), torch.zeros(1), 0.5)") {
@@ -317,7 +308,6 @@ fn convert(id: ZooId, target: Target, o: &zoo::Options, state: &Mutex<State>, ca
     let mut onnx = l.files.onnx.clone();
     if id.needs_export() && onnx.is_none() {
         match (id, runtime::memory_mb()) {
-            (ZooId::KoharuLayout, Some((_, free))) => say(state, format!("This computer has about {free} MB of memory free; converting needs roughly 3 GB.")),
             (ZooId::ModernBertChar, Some((_, free))) => say(state, format!("This computer has about {free} MB of memory free; converting needs roughly 5 GB.")),
             _ => {}
         }
@@ -337,11 +327,6 @@ fn convert(id: ZooId, target: Target, o: &zoo::Options, state: &Mutex<State>, ca
             ZooId::ModernBertChar => {
                 c.arg("--weights").arg(&weights).arg("--config").arg(source("config")?).arg("--rtd").arg(source("rtd_head")?);
                 serde_json::json!({"exporter": "export_modernbert.py", "implementation": "plain PyTorch, compared with transformers when installed", "precision": "float32", "outputs": ["target_logp", "top_logp", "top_ids", "rtd"]})
-            }
-            ZooId::KoharuLayout => {
-                let config = l.sources.iter().find(|(r, _)| r == "config").map(|(_, p)| p.clone()).ok_or("config missing")?;
-                c.arg("layout").arg("--weights").arg(&weights).arg("--config").arg(&config).arg("--resolution").arg(o.layout_resolution.to_string());
-                serde_json::json!({"exporter": "export_koharu.py layout", "rfdetr": RFDETR_VERSION, "resolution": o.layout_resolution, "attention": "computed in slices"})
             }
             _ => {
                 let root = ensure_hisam(state)?;

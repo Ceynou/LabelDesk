@@ -1674,12 +1674,8 @@ pub fn pass_items(page: &PageFile, cfg: &ProjectConfig, pass: Pass, filter: Opti
         Pass::CharBoxes => page.annotations.iter().filter(|a| a.level == Level::Line && !a.text().trim().is_empty() && cfg.requirement(Level::Char, &a.classes) != Requirement::Disabled).collect(),
         Pass::Legibility | Pass::TextType => region_units(page),
         Pass::Rest => page.annotations.iter().filter(|a| a.level != Level::Char && a.level != Level::Page).collect(),
-        // labels with masks, and every line once the page has masks at all (a text mask run or
-        // masks made by hand)
-        Pass::Masks => {
-            let page_has = page.annotations.iter().any(|a| !a.masks.is_empty()) || page.inference_runs.iter().any(|r| r.config.contains_key("mask"));
-            page.annotations.iter().filter(|a| !a.masks.is_empty() || (page_has && a.level == Level::Line)).collect()
-        }
+        // the text, once everything else is annotated (the last pass)
+        Pass::Masks => page.annotations.iter().filter(|a| takes_masks(page, a)).collect(),
         _ => Vec::new(),
     };
     v.retain(|a| filter.is_none_or(|f| f.contains(&a.id)));
@@ -2714,4 +2710,14 @@ pub fn fit_labels(page: &mut PageFile, img: &image::RgbaImage, ids: &[String]) -
         }
     }
     n
+}
+
+/// The labels that get instance masks: the text itself. Lines and words, and text regions
+/// without lines of their own (where the region carries the text). Balloons and panels don't.
+pub fn takes_masks(page: &PageFile, a: &Annotation) -> bool {
+    match a.level {
+        Level::Line | Level::Word => true,
+        Level::Region => !page.annotations.iter().any(|l| matches!(l.level, Level::Line | Level::Word) && l.parent.as_deref() == Some(a.id.as_str())),
+        _ => false,
+    }
 }

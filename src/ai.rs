@@ -24,8 +24,6 @@ pub enum JobKind {
     RecognizeImage { annotation_id: String, image: Arc<image::RgbaImage>, quad: [P; 4], target_size: [u32; 2] },
     /// AnimeText: text blocks of the page.
     Blocks,
-    /// Koharu layout: text, sound effects, balloons and panels.
-    Layout,
     /// Koharu text masks: which pixels are text.
     TextMask,
     /// charspot on text blocks: lines with their characters inside each block.
@@ -52,7 +50,6 @@ impl JobKind {
     pub fn zoo_model(&self, reader: Reader) -> Option<ZooId> {
         match self {
             JobKind::Blocks => Some(ZooId::AnimeText),
-            JobKind::Layout => Some(ZooId::KoharuLayout),
             JobKind::TextMask => Some(ZooId::KoharuTextMask),
             JobKind::TextCheck { .. } => Some(ZooId::ModernBertChar),
             JobKind::ReadBlocks { .. } | JobKind::Characters { .. } => Some(ZooId::Charspot),
@@ -96,7 +93,6 @@ pub struct Worker {
 pub struct ZooCache {
     anime: Option<(zoo::Options, zoo::AnimeText)>,
     charspot: Option<(zoo::Options, zoo::Charspot)>,
-    layout: Option<(zoo::Options, zoo::KoharuLayout)>,
     mask: Option<(zoo::Options, zoo::KoharuTextMask)>,
     check: Option<(zoo::Options, crate::textcheck::TextChecker)>,
 }
@@ -163,6 +159,7 @@ impl Worker {
                             }
                         }
                         if let Some(a) = adapter.as_mut() {
+                            a.tune(&job.zoo.tune);
                             let ev = match run_job(a.as_mut(), &job) {
                                 Ok(run) => Event::Done { page_id: job.page_id.clone(), run, mask: None },
                                 Err(error) => Event::Failed { page_id: job.page_id.clone(), error },
@@ -306,27 +303,6 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
             }
             (m.model.clone(), m.config(), RunScope::Page)
         }
-        JobKind::Layout => {
-            let m = cached!(cache.layout, o, zoo::KoharuLayout, ZooId::KoharuLayout, ready);
-            let mut found = m.detect(&img)?;
-            // panels first, then balloons, then text: parents are proposed before what they hold
-            let rank = |l: &str| match l {
-                "panel" => 0,
-                "bubble" => 1,
-                _ => 2,
-            };
-            found.sort_by(|a, b| rank(&a.label).cmp(&rank(&b.label)).then(b.score.total_cmp(&a.score)));
-            for (i, f) in found.into_iter().enumerate() {
-                let (level, class) = match f.label.as_str() {
-                    "panel" => (Level::Panel, None),
-                    "bubble" => (Level::Container, None),
-                    "onomatopoeia" => (Level::Region, Some("sfx".to_string())),
-                    _ => (Level::Region, None),
-                };
-                predictions.push(Prediction { index: i, quad: box_quad(&f.bbox), detection_score: Some(r4(f.score)), level: Some(level), class, label: Some(f.label), polygon: f.polygon, ..Default::default() });
-            }
-            (m.model.clone(), m.config(), RunScope::Page)
-        }
         JobKind::TextMask => {
             let m = cached!(cache.mask, o, zoo::KoharuTextMask, ZooId::KoharuTextMask, ready);
             let mk = m.mask(&img)?;
@@ -344,7 +320,7 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
                 let Some(crop) = geom::crop(&img, lo, hi) else { continue };
                 let off = [lo[0].floor().max(0.0), lo[1].floor().max(0.0)];
                 let chars = m.read(&crop)?;
-                let (vertical, lines) = zoo::group_lines(&chars);
+                let (vertical, lines) = zoo::group_lines(&chars, m.line_gap);
                 for (li, line) in lines.iter().enumerate() {
                     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
                     for &k in line {
@@ -374,8 +350,7 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
                     }
                 }
             }
-            let mut c = m.config();
-            c.insert("lines".into(), "a new line starts where the next character jumps sideways by more than 0.6 of a character".into());
+            let c = m.config();
             (m.model.clone(), c, RunScope::Page)
         }
         JobKind::Characters { annotation_id, quad, target_size, rectified } => {

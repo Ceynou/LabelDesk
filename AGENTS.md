@@ -27,16 +27,16 @@ cargo run -- --screenshot shots/review.png  # renders ~120 frames, saves a PNG, 
 | `src/assist.rs` | assisted annotation: character proposals (incl. monospace and tate-chu-yoko), reading order, quick-review needs, review workflow passes (`Pass`, `Workflow`, `page_steps`), grouping, shape helpers, fitting boxes to the ink (`fit_to_ink`, `fit_label`), model confidence (`sureness`, `doubt`), taxonomy migration |
 | `src/ai.rs`, `src/ocr.rs`, `src/ctc_lm.rs` | background OCR worker, PP-OCRv6 manga adapter, CTC + language-model decoder |
 | `src/models.rs` | model capabilities (lines, reading, characters, regions, balloons, panels, masks, order) and known/planned models |
-| `src/zoo.rs` | AnimeText, charspot (muscgab/manga-ocr-charspot-base), Koharu layout and text-mask, and Hayai segmentation adapters: locating files in the HF cache, pre/post-processing, line grouping, instance masks, mask outlines |
+| `src/zoo.rs` | AnimeText, charspot (muscgab/manga-ocr-charspot-base), Koharu text-mask, Hayai segmentation and the text check's options; per-model advanced settings (`Options::tune`): locating files in the HF cache, pre/post-processing, line grouping, instance masks, mask outlines |
 | `src/textcheck.rs` | the optional text check (ModernBERT manga characters): the model card's normalization with each character's origin, its own ONNX Runtime session (int64 inputs), doubtful characters and suggestions |
 | `src/hfget.rs` | downloading a model into the Hugging Face cache layout (blobs by SHA-256, snapshot links, `refs/main`) |
 | `src/masks.rs` | instance mask buffers: brush, fill, lasso, flood fill, paste, crop, content-addressed PNGs |
-| `src/app/mask_edit.rs`, `src/app/model_masks.rs` | the Mask tool, its floating bar and the Mask tab; Hayai runs in the background and its instances are matched to labels |
+| `src/app/mask_edit.rs`, `src/app/model_masks.rs` | the Mask tool (text labels only, painted on a virtual picture of the label alone), its floating bar and the Mask tab; Hayai runs in the background (`Use`: propose chosen classes and/or text masks) |
 | `src/engine.rs`, `src/ncnn.rs` | one `Engine` over ONNX Runtime or ncnn (Vulkan GPU / CPU); ncnn's C API loaded at run time |
 | `src/runtime.rs` | data folder, pinned official downloads (ONNX Runtime, ncnn, pnnx) with SHA-256, probing libraries in a child process, cached file hashes |
-| `src/convert.rs`, `convert/export_koharu.py`, `convert/export_modernbert.py` | conversions: PyTorch → ONNX in the chosen Python venv, ONNX → ncnn with pnnx; `conversion.json` records |
+| `src/convert.rs`, `convert/export_koharu.py` (text masks), `convert/export_modernbert.py` | conversions: PyTorch → ONNX in the chosen Python venv, ONNX → ncnn with pnnx; `conversion.json` records |
 | `src/app/models_window.rs` | the Models window |
-| `src/app/pipeline.rs` | pre-annotation with the local models in one go: layout → reading (charspot on each text region) → second reading (PP-OCR) → reading order → text check (optional), page by page, each step waiting for the previous; the texts the text check gets; the AI region tool |
+| `src/app/pipeline.rs` | pre-annotation as the person chose it (`Steps`: which model finds panels, balloons, text regions, sound effects; which steps run; the Pipeline window): layout (Hayai, no masks) → text regions (AnimeText) → reading (charspot on each text region) → second reading (PP-OCR) → reading order → text check (optional), page by page, each step waiting for the previous; the texts the text check gets; the AI region tool |
 | `src/app/sheet.rs` | the transcription sheet: every line of a page with its crop, agreement of the two readers, confirming many lines in one step |
 | `src/zoo_tests.rs` | proposals from the added models; real models on the sample page when installed |
 | `src/git.rs` | committing reviewed pages (only that page's files) |
@@ -85,9 +85,11 @@ cargo run -- --screenshot shots/review.png  # renders ~120 frames, saves a PNG, 
   `cargo run -- --try-model animetext picture.png [onnx|ncnn-gpu|ncnn-cpu]`; point
   `LABELDESK_DATA_DIR` at `target/ld-data` to keep test installs out of the real data folder.
 - **A validation rule**: add it to `validate::RULES` with a default severity and a test.
-- **A model in pre-annotation**: give it a place in `App::pipeline_plan` (which model each step
-  uses when several are ready) and start it in `App::pipeline_step`; return `true` when the step
-  started background work so the next step waits. A reader that can read single lines also
+- **A model in pre-annotation**: add it to the choices of the jobs it can do (`Find::choices`,
+  or a step in `Steps`), work out in `App::pipeline_plan` whether it runs, and start it in
+  `App::pipeline_step`; return `true` when the step started background work so the next step
+  waits. Its thresholds go in `zoo::Tuning` with a row in the Models window's advanced
+  settings, and into its run's `config`. A reader that can read single lines also
   works for `JobKind::SecondReading` (`config.task` = `second reading`, one prediction per line
   with `annotation_id`); `assist::second_reading` finds it for the audit. A checker that only
   reads text works like `JobKind::TextCheck` (`config.task` = `text check`, the checked text in

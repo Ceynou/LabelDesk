@@ -16,6 +16,15 @@ pub const ROLES: [(&str, &str, [u8; 3]); 4] = [
     ("text_region", "Text area", [0, 188, 212]),
 ];
 
+/// The kinds of mask a text label can have (the order of keys 1–3 in the Mask tool). `area`
+/// (a balloon's or panel's whole shape) is still read from older projects but not made any more.
+pub const TEXT_ROLES: [&str; 3] = ["ink", "occlusion", "text_region"];
+
+/// The kinds of mask offered, with their names and colours.
+pub fn text_roles() -> impl Iterator<Item = &'static (&'static str, &'static str, [u8; 3])> {
+    ROLES.iter().filter(|r| TEXT_ROLES.contains(&r.0))
+}
+
 /// The mask a label usually has: its text pixels, or for balloons and panels their area.
 pub fn default_role(level: crate::schema::Level) -> &'static str {
     match level {

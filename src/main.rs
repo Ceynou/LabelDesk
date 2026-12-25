@@ -103,12 +103,11 @@ fn main() -> eframe::Result<()> {
             "--convert" => {
                 let id = match args.next().as_deref() {
                     Some("animetext") => zoo::ZooId::AnimeText,
-                    Some("layout") => zoo::ZooId::KoharuLayout,
                     Some("textmask") => zoo::ZooId::KoharuTextMask,
                     Some("hayai") => zoo::ZooId::HayaiSeg,
                     Some("textcheck") => zoo::ZooId::ModernBertChar,
                     _ => {
-                        eprintln!("--convert animetext|layout|textmask|hayai|textcheck [onnx|ncnn]");
+                        eprintln!("--convert animetext|textmask|hayai|textcheck [onnx|ncnn]");
                         std::process::exit(2);
                     }
                 };
@@ -142,7 +141,7 @@ fn main() -> eframe::Result<()> {
             "-h" | "--help" => {
                 println!(
                     "LabelDesk: comic OCR annotation.\n\nUsage: labeldesk [project-folder] [--screenshot out.png]\n       \
-                     labeldesk --try-model <animetext|charspot|layout|textmask|hayai> <picture> [onnx|ncnn-gpu|ncnn-cpu]\n       \
+                     labeldesk --try-model <animetext|charspot|textmask|hayai> <picture> [onnx|ncnn-gpu|ncnn-cpu]\n       \
                      labeldesk --check-text <line> [line…]   (the text check on the lines of one text)\n\n\
                      A project folder holds project.json and one annotations/<page>.json per picture (see FORMAT.md inside)."
                 );
@@ -207,7 +206,6 @@ fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32
     let id = match model {
         "animetext" => zoo::ZooId::AnimeText,
         "charspot" => zoo::ZooId::Charspot,
-        "layout" => zoo::ZooId::KoharuLayout,
         "textmask" => zoo::ZooId::KoharuTextMask,
         "hayai" => zoo::ZooId::HayaiSeg,
         _ => {
@@ -241,15 +239,10 @@ fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32
         zoo::ZooId::Charspot => {
             let mut m = zoo::Charspot::load(&o)?;
             let c = m.read(&img)?;
-            let (v, lines) = zoo::group_lines(&c);
+            let (v, lines) = zoo::group_lines(&c, m.line_gap);
             let mut out = vec![format!("text: {}", c.iter().map(|c| c.text.as_str()).collect::<String>()), format!("{} line(s), vertical {v}", lines.len())];
             out.extend(c.iter().map(|c| format!("{} {:.3} {:?}", c.text, c.score, c.bbox)));
             Ok((m.model.runtime.clone(), out))
-        }
-        zoo::ZooId::KoharuLayout => {
-            let mut m = zoo::KoharuLayout::load(&o)?;
-            let f = m.detect(&img)?;
-            Ok((m.model.runtime.clone(), f.iter().map(|f| format!("{} {:.3} {:?}{}", f.label, f.score, f.bbox, if f.polygon.is_some() { " (outline)" } else { "" })).collect()))
         }
         zoo::ZooId::KoharuTextMask => {
             let mut m = zoo::KoharuTextMask::load(&o)?;

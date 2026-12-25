@@ -248,7 +248,9 @@ fn queues_metrics_and_sessions() {
     assert_eq!(first.first(), Some(&"その夜"), "reading order: the caption in panel 1 comes first: {first:?}");
     let passes: Vec<assist::Pass> = steps.iter().map(|i| i.pass).collect();
     assert!(passes.windows(2).all(|w| w[0] <= w[1]), "passes run one after the other");
-    assert_eq!(passes.last(), Some(&assist::Pass::ReadingOrder), "reading order is last (masks come after it only on pages with masks)");
+    assert_eq!(passes.last(), Some(&assist::Pass::Masks), "masks come last, once everything else is annotated");
+    let masked: Vec<&Annotation> = steps.iter().filter(|i| i.pass == assist::Pass::Masks).filter_map(|i| s.pages[0].get(i.annotation_id.as_ref().unwrap())).collect();
+    assert!(!masked.is_empty() && masked.iter().all(|a| matches!(a.level, Level::Line | Level::Word | Level::Region)), "only text is masked");
     assert!(steps.iter().any(|i| i.pass == assist::Pass::MissingBoxes && i.annotation_id.is_none()), "page steps have no label");
     // missing boxes at the end move before the reading order
     let late = assist::Workflow { missing_at_end: true, ..Default::default() };

@@ -121,6 +121,21 @@ impl CtcLm {
         Ok(CtcLm { vocab: vocab.to_vec(), fv, alpha: 0.35, beta: 2.0, beam: 10, cand: 8, n, v, a, b, cache: Default::default() })
     }
 
+    /// The language model's weight and the beam width (advanced settings).
+    pub fn set(&mut self, alpha: f64, beam: usize) {
+        if (alpha - self.alpha).abs() > 1e-12 || beam != self.beam {
+            self.alpha = alpha.max(0.0);
+            self.beam = beam.max(1);
+            self.cache = Default::default();
+        }
+    }
+    pub fn alpha(&self) -> f64 {
+        self.alpha
+    }
+    pub fn beam(&self) -> usize {
+        self.beam
+    }
+
     pub fn order(&self) -> usize {
         self.n
     }

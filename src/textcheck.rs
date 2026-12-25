@@ -270,6 +270,11 @@ pub struct TextChecker {
     session: Session,
     pub model: ModelRef,
     pub vocab: Vocab,
+    /// Thresholds (advanced settings; the constants above are the defaults).
+    doubt: f64,
+    ratio: f64,
+    rtd_look: f64,
+    keep_look: f64,
 }
 
 fn sigmoid(x: f64) -> f64 {
@@ -292,14 +297,15 @@ impl TextChecker {
             .commit_from_file(&onnx)
             .map_err(|e| format!("{}: {e}", onnx.display()))?;
         let model = zoo::model_ref(&l, Backend::Onnx, &crate::runtime::ort_runtime_label())?;
-        Ok(TextChecker { session, model, vocab })
+        let t = &o.tune;
+        Ok(TextChecker { session, model, vocab, doubt: t.check_doubt, ratio: t.check_ratio, rtd_look: t.check_rtd, keep_look: t.check_keep })
     }
 
     pub fn config(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
         let mut m = std::collections::BTreeMap::new();
         m.insert("context".into(), "the lines of one text region joined in reading order, normalized as the model card says".into());
-        m.insert("looked_at".into(), format!("hidden in turn with up to {WINDOW} characters of context on each side: replaced-token score ≥ {RTD_LOOK}, below {KEEP_LOOK} unhidden, another best guess, the first and last two characters, and those before punctuation (at most {MAX_LOOKS} per text)").into());
-        m.insert("doubtful".into(), format!("hidden, below {DOUBT_BELOW}, with a letter at least {SUGGEST_RATIO}× as likely (punctuation is not judged)").into());
+        m.insert("looked_at".into(), format!("hidden in turn with up to {WINDOW} characters of context on each side: replaced-token score ≥ {}, below {} unhidden, another best guess, the first and last two characters, and those before punctuation (at most {MAX_LOOKS} per text)", self.rtd_look, self.keep_look).into());
+        m.insert("doubtful".into(), format!("hidden, below {}, with a letter at least {}× as likely (punctuation is not judged)", self.doubt, self.ratio).into());
         m
     }
 
@@ -357,7 +363,7 @@ impl TextChecker {
             let best = out.top(0, i).next().map(|(id, _)| id).unwrap_or(ids[i]);
             // where the unhidden pass is blind: little context on one side
             let edge = k == 0 || k + 2 >= n || !letter(&part[k + 1].ch);
-            if rtd >= RTD_LOOK || keep < KEEP_LOOK || best != ids[i] || edge {
+            if rtd >= self.rtd_look || keep < self.keep_look || best != ids[i] || edge {
                 looks.push((k, rtd.max(1.0 - keep)));
             }
         }
@@ -383,11 +389,11 @@ impl TextChecker {
                 // a letter for a letter: punctuation choices are style, not misreadings
                 let alt = o.top(b, j).find(|&(id, _)| id != ids[i] && !self.vocab.special(id) && self.vocab.tokens.get(id as usize).is_some_and(|t| letter(t)));
                 let Some((line, at)) = part[k].from else { continue };
-                if p_found >= DOUBT_BELOW {
+                if p_found >= self.doubt {
                     continue;
                 }
                 let (suggest, p_suggest) = match alt {
-                    Some((id, p)) if p >= p_found * SUGGEST_RATIO => (self.vocab.tokens.get(id as usize).cloned(), p),
+                    Some((id, p)) if p >= p_found * self.ratio => (self.vocab.tokens.get(id as usize).cloned(), p),
                     _ => continue,
                 };
                 let found = res[line].text.graphemes(true).nth(at).unwrap_or("").to_string();

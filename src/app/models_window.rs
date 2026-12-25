@@ -368,6 +368,7 @@ impl App {
                 Some(v) => ui.label(good(format!("In the local cache: {v}"))),
                 None => ui.label(bad("Not in the local Hugging Face cache")),
             };
+            self.tuning_ui(ui, None);
         });
         let task_running = self.models_ui.task.as_ref().is_some_and(|t| t.state.lock().unwrap().running);
         for id in ZooId::ALL {
@@ -412,23 +413,9 @@ impl App {
                             }
                         });
                     }
-                    ZooId::KoharuLayout => {
-                        ui.horizontal(|ui| {
-                            ui.label("Picture size");
-                            let mut r = self.settings.models.layout_resolution;
-                            egui::ComboBox::from_id_salt("layout-res").selected_text(format!("{r} px")).show_ui(ui, |ui| {
-                                for x in zoo::LAYOUT_RESOLUTIONS {
-                                    ui.selectable_value(&mut r, x, format!("{x} px{}", if x == 1920 { " (the model's own, best)" } else { " (faster, less memory, misses more small text)" }));
-                                }
-                            });
-                            if r != self.settings.models.layout_resolution {
-                                self.settings.models.layout_resolution = r;
-                                self.settings.save();
-                            }
-                        });
-                    }
                     _ => {}
                 }
+                self.tuning_ui(ui, Some(id));
                 match &found {
                     Some(Ok(l)) => {
                         let onnx = l.files.onnx.is_some();
@@ -572,4 +559,95 @@ impl App {
 fn open_folder(p: &std::path::Path) -> std::io::Result<()> {
     let prog = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     std::process::Command::new(prog).arg(p).spawn().map(|_| ())
+}
+
+impl App {
+    /// A model's advanced settings (folded away): thresholds and the like, each explained, with
+    /// a button back to the defaults. `None`: PP-OCR.
+    fn tuning_ui(&mut self, ui: &mut egui::Ui, id: Option<ZooId>) {
+        let mut o = self.settings.models.clone();
+        let key = id.map(|z| z.key()).unwrap_or("ppocr");
+        egui::CollapsingHeader::new("Advanced settings").id_salt(("tune", key)).show(ui, |ui| {
+            let pct = |ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64, text: &str, tip: &str| {
+                ui.add(egui::Slider::new(v, lo..=hi).text(text).max_decimals(3)).on_hover_text(tip);
+            };
+            let t = &mut o.tune;
+            match id {
+                Some(ZooId::AnimeText) => {
+                    let mut thr = o.anime_threshold.unwrap_or(0.0) as f64;
+                    let mut own = o.anime_threshold.is_none();
+                    ui.checkbox(&mut own, "Score threshold: the model's own (its best F1)");
+                    if !own {
+                        pct(ui, &mut thr, 0.05, 0.95, "score threshold", "Text blocks scored below this are not proposed. Lower finds more, with more false ones.");
+                    }
+                    o.anime_threshold = (!own).then_some(if thr <= 0.0 { 0.3 } else { thr as f32 });
+                    pct(ui, &mut o.tune.anime_iou, 0.1, 0.95, "overlap (IoU) to merge", "Boxes overlapping more than this are taken as one (non-maximum suppression). Lower merges more.");
+                }
+                Some(ZooId::HayaiSeg) => {
+                    let mut g = o.hayai_threshold as f64;
+                    pct(ui, &mut g, 0.05, 0.95, "score threshold", "Instances scored below this are dropped (unless the class has its own threshold below).");
+                    o.hayai_threshold = g as f32;
+                    ui.label(RichText::new("Per class (empty: the threshold above)").color(MUTED).size(11.0));
+                    for (c, name) in [("panel", "panels"), ("bubble", "balloons"), ("text", "text"), ("onomatopoeia", "sound effects")] {
+                        ui.horizontal(|ui| {
+                            let mut own = o.tune.hayai_class.contains_key(c);
+                            if ui.checkbox(&mut own, name).changed() {
+                                if own {
+                                    o.tune.hayai_class.insert(c.into(), o.hayai_threshold);
+                                } else {
+                                    o.tune.hayai_class.remove(c);
+                                }
+                            }
+                            if let Some(v) = o.tune.hayai_class.get_mut(c) {
+                                let mut x = *v as f64;
+                                ui.add(egui::Slider::new(&mut x, 0.05..=0.95).max_decimals(3));
+                                *v = x as f32;
+                            }
+                        });
+                    }
+                    pct(ui, &mut o.tune.hayai_iou, 0.1, 0.95, "overlap (IoU) to merge", "Boxes of one class overlapping more than this are taken as one (non-maximum suppression).");
+                    let mut m = o.tune.hayai_mask as f64;
+                    pct(ui, &mut m, 0.1, 0.9, "mask threshold", "A pixel belongs to an instance's mask above this probability. Higher gives thinner masks.");
+                    o.tune.hayai_mask = m as f32;
+                    ui.add(egui::Slider::new(&mut o.tune.hayai_max, 10..=1000).text("most instances per page"));
+                }
+                Some(ZooId::Charspot) => {
+                    pct(ui, &mut t.charspot_min_score, 0.0, 0.9, "least character score", "Characters the model scored below this are dropped. 0 keeps everything it read (unsure ones are marked for the audit anyway).");
+                    pct(ui, &mut t.charspot_line_gap, 0.2, 1.5, "sideways jump for a new line", "A new line starts where the next character moves sideways by more than this share of a character. Lower splits more.");
+                }
+                Some(ZooId::KoharuTextMask) => {
+                    let mut x = t.textmask_threshold as f64;
+                    pct(ui, &mut x, 0.1, 0.9, "text pixel threshold", "A pixel is text above this probability.");
+                    t.textmask_threshold = x as f32;
+                }
+                Some(ZooId::ModernBertChar) => {
+                    pct(ui, &mut t.check_doubt, 0.001, 0.2, "doubtful below", "A character is doubtful when the model finds it less likely than this in its sentence. Higher doubts more.");
+                    pct(ui, &mut t.check_ratio, 2.0, 200.0, "suggestion at least × as likely", "And another letter must be at least this many times as likely. Lower doubts more.");
+                    pct(ui, &mut t.check_rtd, 0.01, 0.9, "look closely from replaced-token score", "Characters the replaced-token head scores above this are hidden and looked at.");
+                    pct(ui, &mut t.check_keep, 0.3, 0.999, "look closely below unhidden likelihood", "Characters the model finds less likely than this when it sees them are hidden and looked at.");
+                }
+                None => {
+                    ui.checkbox(&mut t.ppocr_lm, "Correct kana readings with its language model");
+                    if t.ppocr_lm {
+                        pct(ui, &mut t.ppocr_lm_weight, 0.0, 1.5, "language model weight", "How much the language model counts against what the picture shows.");
+                        ui.add(egui::Slider::new(&mut t.ppocr_beam, 1..=50).text("beam width")).on_hover_text("Readings kept at each step of the search. Wider is slower and rarely better.");
+                    }
+                }
+            }
+            if ui.small_button("Back to the defaults").clicked() {
+                o.tune.reset(id);
+                if id == Some(ZooId::AnimeText) {
+                    o.anime_threshold = None;
+                }
+                if id == Some(ZooId::HayaiSeg) {
+                    o.hayai_threshold = zoo::Options::default().hayai_threshold;
+                }
+            }
+            ui.label(RichText::new("Every run records the values it used.").color(MUTED).size(10.5));
+        });
+        if o != self.settings.models {
+            self.settings.models = o;
+            self.settings.save();
+        }
+    }
 }

@@ -57,6 +57,8 @@ pub trait OcrAdapter: Send {
     fn config(&self) -> BTreeMap<String, serde_json::Value>;
     fn detect(&mut self, img: &image::RgbaImage) -> Result<Vec<Detection>, String>;
     fn recognize(&mut self, crop: &image::RgbaImage) -> Result<Recognition, String>;
+    /// Take the advanced settings of the Models window.
+    fn tune(&mut self, _o: &crate::zoo::Tuning) {}
 }
 
 // ---------------------------------------------------------------- model resolution
@@ -225,6 +227,7 @@ pub struct PpOcrManga {
     vocab: Vec<String>,
     version: (u32, u32),
     lm: Option<crate::ctc_lm::CtcLm>,
+    use_lm: bool,
     /// Probabilities and plain reading of the last recognised crop (for checks).
     pub last_probs: Vec<f32>,
     pub last_greedy: String,
@@ -280,7 +283,7 @@ impl PpOcrManga {
             Some(p) => Some(crate::ctc_lm::CtcLm::load(&vocab, p)?),
             None => None,
         };
-        Ok(Self { model, det, rec, vocab, version: c.version, lm, last_probs: Vec::new(), last_greedy: String::new(), det_long_side: 960.0, thresh: 0.15, box_thresh: 0.25, unclip_ratio: 1.4 })
+        Ok(Self { model, det, rec, vocab, version: c.version, lm, use_lm: true, last_probs: Vec::new(), last_greedy: String::new(), det_long_side: 960.0, thresh: 0.15, box_thresh: 0.25, unclip_ratio: 1.4 })
     }
 }
 
@@ -325,11 +328,19 @@ impl OcrAdapter for PpOcrManga {
         m.insert("rec_width_rule".into(), width.into());
         m.insert("rec_vertical_rule".into(), "crops taller than wide are turned 90° counter-clockwise".into());
         let decode = match &self.lm {
-            Some(lm) => format!("CTC prefix beam search with a character {}-gram LM (alpha 0.35, beta 2.0, beam 10, 8 candidates per step); only lines with kana; greedy kept for punctuation, marks, repeats and small/large kana (veto 1mrs)", lm.order()),
+            Some(lm) if self.use_lm => format!("CTC prefix beam search with a character {}-gram LM (alpha {}, beta 2.0, beam {}, 8 candidates per step); only lines with kana; greedy kept for punctuation, marks, repeats and small/large kana (veto 1mrs)", lm.order(), lm.alpha(), lm.beam()),
+            Some(_) => "CTC greedy (language model switched off)".to_string(),
             None => "CTC greedy".to_string(),
         };
         m.insert("rec_decode".into(), decode.into());
         m
+    }
+
+    fn tune(&mut self, t: &crate::zoo::Tuning) {
+        self.use_lm = t.ppocr_lm;
+        if let Some(lm) = self.lm.as_mut() {
+            lm.set(t.ppocr_lm_weight, t.ppocr_beam);
+        }
     }
 
     fn detect(&mut self, img: &image::RgbaImage) -> Result<Vec<Detection>, String> {
@@ -474,7 +485,7 @@ impl OcrAdapter for PpOcrManga {
         }
         let score = if kept.is_empty() { 0.0 } else { kept.iter().sum::<f64>() / kept.len() as f64 };
         self.last_greedy = text.clone();
-        if let Some(lm) = &self.lm {
+        if let Some(lm) = self.lm.as_ref().filter(|_| self.use_lm) {
             if v == self.vocab.len() {
                 text = lm.decode(&probs, v, &text);
             }
@@ -492,12 +503,27 @@ pub fn load_adapter(pinned: Option<&ModelRef>) -> Result<Box<dyn OcrAdapter>, St
             hf_cache_dirs().first().map(|p| p.display().to_string()).unwrap_or_default()
         ));
     }
-    let chosen = match pinned {
-        Some(p) => cands
-            .iter()
-            .find(|c| c.revision == p.revision && c.version_str() == p.version)
-            .ok_or_else(|| format!("The pinned model {} ({}) is no longer in the cache. Choose a model explicitly in Project settings.", p.version, &p.revision[..p.revision.len().min(10)]))?,
-        None => &cands[0],
-    };
-    Ok(Box::new(PpOcrManga::load(chosen, pinned)?))
+    let (chosen, _) = resolve_pin(&cands, pinned);
+    let still = pinned.filter(|p| chosen.revision == p.revision && chosen.version_str() == p.version);
+    Ok(Box::new(PpOcrManga::load(chosen, still)?))
+}
+
+/// The cached version to use for a project's pin: the pinned one when it is still in the cache;
+/// otherwise the same version under another revision (a re-upload), else the newest. The
+/// second value says what changed, for the person.
+pub fn resolve_pin<'a>(cands: &'a [Candidate], pinned: Option<&ModelRef>) -> (&'a Candidate, Option<String>) {
+    let Some(p) = pinned else { return (&cands[0], None) };
+    if let Some(c) = cands.iter().find(|c| c.revision == p.revision && c.version_str() == p.version) {
+        return (c, None);
+    }
+    let short = |r: &str| r[..r.len().min(8)].to_string();
+    let c = cands.iter().find(|c| c.version_str() == p.version).unwrap_or(&cands[0]);
+    let note = format!(
+        "PP-OCR {} (revision {}), which this project used, is no longer in your Hugging Face cache; it now uses {} (revision {}). Every run records which one read it.",
+        p.version,
+        short(&p.revision),
+        c.version_str(),
+        short(&c.revision)
+    );
+    (c, Some(note))
 }

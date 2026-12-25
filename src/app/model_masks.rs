@@ -1,8 +1,9 @@
-//! Instance masks from Hayai (YOLO26m segmentation). The whole page goes to the model in the
-//! background; each panel, balloon, text block and sound effect comes back with its own pixel
-//! mask. The masks are matched to the labels already drawn and, when asked, what nobody drew yet
-//! is proposed as new labels. Everything arrives as proposals, one undo step per page. Masks a
-//! person drew or checked are never replaced.
+//! Hayai (YOLO26m segmentation) in the background. The whole page goes to the model; each panel,
+//! balloon, text block and sound effect comes back with its own pixel mask. A run does what it
+//! is asked (`Use`): propose the chosen classes as new labels where nobody drew them (the
+//! pre-annotation's layout step), and/or give text labels their text-pixel masks (at the end,
+//! once everything else is annotated). Everything arrives as proposals, one undo step per page.
+//! Masks a person drew or checked are never replaced.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -26,6 +27,27 @@ pub enum Target {
 
 type Config = BTreeMap<String, serde_json::Value>;
 
+/// What a Hayai run is for.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Use {
+    /// Hayai's classes proposed as new labels where none is drawn yet (`panel`, `bubble`,
+    /// `text`, `onomatopoeia`).
+    pub propose: Vec<String>,
+    /// Give the target text labels their text-pixel masks.
+    pub masks: bool,
+}
+
+impl Use {
+    /// Text-pixel masks for text labels, nothing else.
+    pub fn masks() -> Use {
+        Use { propose: Vec::new(), masks: true }
+    }
+    /// Labels for these classes, no masks.
+    pub fn find(classes: &[&str]) -> Use {
+        Use { propose: classes.iter().map(|c| c.to_string()).collect(), masks: false }
+    }
+}
+
 /// What the model found on one page.
 #[derive(Clone)]
 pub struct Found {
@@ -39,7 +61,7 @@ pub struct Found {
 pub struct Batch {
     page_id: String,
     target: Target,
-    propose: bool,
+    use_: Use,
     found: Result<Found, String>,
 }
 
@@ -53,14 +75,12 @@ pub struct ModelMasks {
     pub cancel: Arc<AtomicBool>,
     /// The last result per page, so masking one more label does not run the model again.
     pub found: HashMap<String, Found>,
-    /// Also propose labels for what nobody drew yet (the Mask tab's choice).
-    pub propose: bool,
 }
 
 impl Default for ModelMasks {
     fn default() -> Self {
         let (tx, rx) = channel();
-        ModelMasks { tx, rx, busy: 0, progress: Arc::new(Mutex::new(String::new())), cancel: Arc::new(AtomicBool::new(false)), found: HashMap::new(), propose: true }
+        ModelMasks { tx, rx, busy: 0, progress: Arc::new(Mutex::new(String::new())), cancel: Arc::new(AtomicBool::new(false)), found: HashMap::new() }
     }
 }
 
@@ -87,23 +107,18 @@ pub fn person_owned(a: &Annotation, role: &str) -> bool {
     a.masks.iter().any(|m| m.role == role) && matches!(a.provenance.fields.get("masks"), Some(FieldState::Manual | FieldState::Corrected | FieldState::Verified | FieldState::Accepted | FieldState::ChangedAfterVerification))
 }
 
-/// Which of Hayai's classes give a label its mask.
+/// Which of Hayai's classes give a label its mask: only text gets masks.
 fn wanted(level: Level) -> &'static [&'static str] {
     match level {
-        Level::Panel => &["panel"],
-        Level::Container => &["bubble"],
         Level::Region | Level::Line | Level::Word | Level::Char => &["text", "onomatopoeia"],
-        Level::Page => &[],
+        _ => &[],
     }
 }
 
-fn bbox_iou(a: (P, P), b: &[f64; 4]) -> f64 {
-    geom::iou(a, ([b[0], b[1]], [b[2], b[3]]))
-}
 
-/// A mask for each label from what Hayai found: panels and balloons take the instance that best
-/// matches their box (their whole area); text labels take the text and sound-effect pixels inside
-/// their own shape. Labels nothing matched are left out.
+
+/// A text-pixel mask for each text label from what Hayai found: the text and sound-effect pixels
+/// inside the label's own shape. Labels nothing matched are left out.
 pub fn match_instances(page: &PageFile, found: &[Instance], ids: &[String]) -> Vec<(String, &'static str, Buffer)> {
     let size = (page.image.width, page.image.height);
     let mut out = Vec::new();
@@ -113,16 +128,10 @@ pub fn match_instances(page: &PageFile, found: &[Instance], ids: &[String]) -> V
         if classes.is_empty() {
             continue;
         }
-        let role = masks::default_role(a.level);
+        let role = "ink";
         let b = a.geometry.bounds();
         let mut buf = Buffer::for_label(a, None, size);
-        let n = if role == "area" {
-            let best = found.iter().filter(|f| classes.contains(&f.label.as_str())).map(|f| (bbox_iou(b, &f.bbox), f)).filter(|(iou, _)| *iou >= 0.5).max_by(|x, y| x.0.total_cmp(&y.0));
-            match best {
-                Some((_, f)) => buf.paste(&f.mask, f.origin, None),
-                None => 0,
-            }
-        } else {
+        let n = {
             let o = buf.origin;
             let (w, h) = buf.img.dimensions();
             let mut n = 0;
@@ -151,13 +160,13 @@ pub fn match_instances(page: &PageFile, found: &[Instance], ids: &[String]) -> V
 
 /// Hayai's findings as predictions for [`ai::apply_run`]: panels first, then balloons, then
 /// text, so parents exist before what they hold.
-fn predictions(found: &[Instance]) -> Vec<Prediction> {
+fn predictions(found: &[Instance], classes: &[String]) -> Vec<Prediction> {
     let rank = |l: &str| match l {
         "panel" => 0,
         "bubble" => 1,
         _ => 2,
     };
-    let mut order: Vec<&Instance> = found.iter().collect();
+    let mut order: Vec<&Instance> = found.iter().filter(|f| classes.iter().any(|c| *c == f.label)).collect();
     order.sort_by(|a, b| rank(&a.label).cmp(&rank(&b.label)).then(b.score.total_cmp(&a.score)));
     order
         .into_iter()
@@ -182,19 +191,26 @@ pub struct Outcome {
     pub errors: Vec<String>,
 }
 
-/// Apply what the model found to a page: new labels (when `propose`), then a mask for every
-/// target label, written into the project's masks folder.
-pub fn apply(page: &mut PageFile, cfg: &ProjectConfig, user: &str, now: &str, root: &std::path::Path, found: &Found, target: &Target, propose: bool) -> Outcome {
+/// Apply what the model found to a page: new labels for the classes asked for, then (when asked)
+/// a text-pixel mask for every target text label, written into the project's masks folder.
+pub fn apply(page: &mut PageFile, cfg: &ProjectConfig, user: &str, now: &str, root: &std::path::Path, found: &Found, target: &Target, use_: &Use) -> Outcome {
     let mut out = Outcome::default();
     let mut config = found.config.clone();
-    config.insert("task".into(), "instance masks (panels, balloons, text, sound effects)".into());
+    let mut task = Vec::new();
+    if !use_.propose.is_empty() {
+        task.push(format!("find {}", use_.propose.join(", ")));
+    }
+    if use_.masks {
+        task.push("text-pixel masks of text labels".to_string());
+    }
+    config.insert("task".into(), task.join("; ").into());
     let mut ids: Vec<String> = match target {
         Target::Labels(ids) => ids.clone(),
-        Target::Page => page.annotations.iter().filter(|a| !matches!(a.level, Level::Page | Level::Char)).map(|a| a.id.clone()).collect(),
+        Target::Page => page.annotations.iter().filter(|a| crate::assist::takes_masks(page, a)).map(|a| a.id.clone()).collect(),
     };
     let run = InferenceRun { id: util::new_id("run"), at: now.into(), by: user.into(), model: found.model.clone(), config: config.clone(), scope: RunScope::Page, image_sha256: found.sha256.clone(), predictions: Vec::new() };
-    if propose {
-        let run = InferenceRun { predictions: predictions(&found.instances), ..run };
+    if !use_.propose.is_empty() {
+        let run = InferenceRun { predictions: predictions(&found.instances, &use_.propose), ..run };
         out.added = ai::apply_run(page, run, cfg).added;
         if let Some(r) = page.inference_runs.last() {
             let new: Vec<String> = r.predictions.iter().filter_map(|p| p.annotation_id.clone()).filter(|id| !ids.contains(id)).collect();
@@ -203,8 +219,12 @@ pub fn apply(page: &mut PageFile, cfg: &ProjectConfig, user: &str, now: &str, ro
     } else {
         page.inference_runs.push(run);
     }
+    if !use_.masks {
+        return out;
+    }
+    ids.retain(|id| page.get(id).is_some_and(|a| crate::assist::takes_masks(page, a)));
     let before = ids.len();
-    ids.retain(|id| page.get(id).is_some_and(|a| !person_owned(a, masks::default_role(a.level))));
+    ids.retain(|id| page.get(id).is_some_and(|a| !person_owned(a, "ink")));
     out.kept = before - ids.len();
     let mut made = Vec::new();
     for (id, role, buf) in match_instances(page, &found.instances, &ids) {
@@ -229,9 +249,9 @@ pub fn apply(page: &mut PageFile, cfg: &ProjectConfig, user: &str, now: &str, ro
 }
 
 impl App {
-    /// Run Hayai on the current page and give masks to `ids` (or every label when `None`).
-    /// `propose` also adds labels for what nobody drew yet.
-    pub fn masks_from_model(&mut self, ids: Option<Vec<String>>, propose: bool, ctx: &egui::Context) {
+    /// Run Hayai on the current page and give text-pixel masks to `ids` (or every text label
+    /// when `None`).
+    pub fn masks_from_model(&mut self, ids: Option<Vec<String>>, ctx: &egui::Context) {
         let Some(pid) = self.cur_id() else { return };
         let target = match ids {
             Some(ids) if ids.is_empty() => {
@@ -241,16 +261,22 @@ impl App {
             Some(ids) => Target::Labels(ids),
             None => Target::Page,
         };
-        self.start_masks(vec![pid], target, propose, ctx);
+        self.start_masks(vec![pid], target, Use::masks(), ctx);
     }
 
-    /// Every page of the project (each page is one undo step).
-    pub fn masks_from_model_all(&mut self, propose: bool, ctx: &egui::Context) {
+    /// Text-pixel masks on every page of the project (each page is one undo step).
+    pub fn masks_from_model_all(&mut self, ctx: &egui::Context) {
         let pages: Vec<String> = self.pages().iter().map(|p| p.page_id.clone()).collect();
-        self.start_masks(pages, Target::Page, propose, ctx);
+        self.start_masks(pages, Target::Page, Use::masks(), ctx);
     }
 
-    pub(super) fn start_masks(&mut self, pages: Vec<String>, target: Target, propose: bool, ctx: &egui::Context) {
+    /// Hayai's panels, balloons, text regions and sound effects (`classes`) as new labels on
+    /// these pages, without masks.
+    pub fn find_with_hayai(&mut self, pages: Vec<String>, classes: &[&str], ctx: &egui::Context) {
+        self.start_masks(pages, Target::Page, Use::find(classes), ctx);
+    }
+
+    pub(super) fn start_masks(&mut self, pages: Vec<String>, target: Target, use_: Use, ctx: &egui::Context) {
         let id = ZooId::HayaiSeg;
         if let Err(e) = self.models_ui.ready(id, &self.settings.models) {
             self.error(format!("{}: {e}. AI → Models… can download it.", id.name()));
@@ -267,7 +293,7 @@ impl App {
             let Some(e) = s.entry(&pid) else { continue };
             // already found on this very picture with the same settings: use it again
             if let Some(f) = self.model_masks.found.get(&pid).filter(|f| f.sha256 == e.sha256 && f.options == o) {
-                let _ = self.model_masks.tx.send(Batch { page_id: pid.clone(), target: target.clone(), propose, found: Ok(f.clone()) });
+                let _ = self.model_masks.tx.send(Batch { page_id: pid.clone(), target: target.clone(), use_: use_.clone(), found: Ok(f.clone()) });
                 continue;
             }
             jobs.push((pid, s.image_path(e), e.sha256.clone()));
@@ -291,14 +317,14 @@ impl App {
                 }
                 let found = detect(&o, &path, &sha);
                 let failed = found.is_err();
-                let _ = tx.send(Batch { page_id: pid, target: target.clone(), propose, found });
+                let _ = tx.send(Batch { page_id: pid, target: target.clone(), use_: use_.clone(), found });
                 repaint.request_repaint();
                 if failed {
                     break; // the model itself failed: the other pages would too
                 }
             }
             progress.lock().unwrap().clear();
-            let _ = tx.send(Batch { page_id: String::new(), target: Target::Page, propose: false, found: Err(String::new()) });
+            let _ = tx.send(Batch { page_id: String::new(), target: Target::Page, use_: Use::default(), found: Err(String::new()) });
             repaint.request_repaint();
         });
         self.flash(format!("{} is looking at {n} page(s) in the background…", id.name()), ctx);
@@ -321,15 +347,19 @@ impl App {
             self.model_masks.found.insert(b.page_id.clone(), found.clone());
             let Some(root) = self.store.as_ref().map(|s| s.root.clone()) else { continue };
             let Some(idx) = self.store.as_ref().and_then(|s| s.index_of(&b.page_id)) else { continue };
-            let (target, propose) = (b.target, b.propose);
-            let Some(out) = self.op_on(idx, move |p, cfg, user, now| apply(p, cfg, user, now, &root, &found, &target, propose)) else { continue };
+            let (target, use_) = (b.target, b.use_);
+            let masks = use_.masks;
+            let Some(out) = self.op_on(idx, move |p, cfg, user, now| apply(p, cfg, user, now, &root, &found, &target, &use_)) else { continue };
             for e in &out.errors {
                 self.error(e.clone());
             }
-            self.masks.show_all = true;
-            let kept = if out.kept > 0 { format!(", {} kept as people made or checked them", out.kept) } else { String::new() };
-            let added = if out.added > 0 { format!(" and {} new label(s)", out.added) } else { String::new() };
-            self.flash(format!("{} mask(s) proposed{added}{kept} — check them in the Mask tab or the Masks review pass (Ctrl+Z undoes)", out.masks), ctx);
+            if masks {
+                self.masks.show_all = true;
+                let kept = if out.kept > 0 { format!(", {} kept as people made or checked them", out.kept) } else { String::new() };
+                self.flash(format!("{} text mask(s) proposed{kept} — check them in the Mask tab or the Masks review pass (Ctrl+Z undoes)", out.masks), ctx);
+            } else {
+                self.flash(format!("{} proposed {} label(s) on {} (Ctrl+Z undoes)", ZooId::HayaiSeg.name(), out.added, b.page_id), ctx);
+            }
         }
     }
 

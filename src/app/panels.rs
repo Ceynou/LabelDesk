@@ -344,28 +344,26 @@ impl App {
                     self.ai_zoo_pages(&all, ai::JobKind::Blocks, &ctx);
                     ui.close();
                 }
-                if item(ui, "Find panels, balloons, text and sound effects (Koharu layout)", crate::zoo::ZooId::KoharuLayout, has).clicked() {
-                    let p = self.page;
-                    self.ai_zoo_pages(&[p], ai::JobKind::Layout, &ctx);
-                    ui.close();
-                }
                 if item(ui, "Mark the text pixels of this page (Koharu text masks)", crate::zoo::ZooId::KoharuTextMask, has).clicked() {
                     let p = self.page;
                     self.ai_zoo_pages(&[p], ai::JobKind::TextMask, &ctx);
                     ui.close();
                 }
                 let nsel = self.selection.len();
-                if item(ui, "Find panels, balloons, text and sound effects with their masks (Hayai)", crate::zoo::ZooId::HayaiSeg, has).on_hover_text("Each label gets its instance mask; what has no label yet is proposed with its mask").clicked() {
-                    self.masks_from_model(None, true, &ctx);
+                let classes = self.settings.pipeline.hayai_classes();
+                let what = if classes.is_empty() { "nothing (the pipeline uses it for nothing)".to_string() } else { classes.join(", ") };
+                if item(ui, &format!("Find {what} (Hayai)"), crate::zoo::ZooId::HayaiSeg, has && !classes.is_empty()).on_hover_text("The classes the pipeline uses Hayai for (AI → Pipeline…); what has no label yet is proposed").clicked() {
+                    let pid = self.cur_id().into_iter().collect();
+                    self.find_with_hayai(pid, &classes, &ctx);
                     ui.close();
                 }
-                if item(ui, &format!("Instance masks of the {nsel} selected label(s) (Hayai)"), crate::zoo::ZooId::HayaiSeg, has && nsel > 0).clicked() {
+                if item(ui, &format!("Text masks of the {nsel} selected label(s) (Hayai)"), crate::zoo::ZooId::HayaiSeg, has && nsel > 0).clicked() {
                     let ids = self.selection.clone();
-                    self.masks_from_model(Some(ids), false, &ctx);
+                    self.masks_from_model(Some(ids), &ctx);
                     ui.close();
                 }
-                if item(ui, "Find panels, balloons, text and sound effects with their masks on every page (Hayai)", crate::zoo::ZooId::HayaiSeg, has && self.pages().len() > 1).on_hover_text("Each page is one undo step; the Mask tab shows the progress and can stop it").clicked() {
-                    self.masks_from_model_all(true, &ctx);
+                if item(ui, "Text masks of every text label on every page (Hayai)", crate::zoo::ZooId::HayaiSeg, has).on_hover_text("Best once everything else is annotated. Each page is one undo step; the Mask tab shows the progress and can stop it").clicked() {
+                    self.masks_from_model_all(&ctx);
                     ui.close();
                 }
                 let regions: Vec<String> = self.cur().map(|p| p.annotations.iter().filter(|a| a.level == Level::Region && self.selection.contains(&a.id)).map(|a| a.id.clone()).collect()).unwrap_or_default();
@@ -518,7 +516,7 @@ impl App {
                 Tool::Order => ("Reading order", "Click items in the order a reader reads them. Starting a group renumbers it."),
                 Tool::Link => ("Link", "With items selected, click their parent (bubble, panel…)."),
                 Tool::AiRegion => ("AI region", "Drag around a text region: it is added, and charspot reads its lines, text and characters in the background."),
-                Tool::Mask => ("Mask", "Click a label, then paint its mask: B brush, E eraser, G fill, L lasso, M box, [ ] size, 1–4 kind, N next, Enter right. Drag elsewhere to move the view; Esc leaves."),
+                Tool::Mask => ("Mask", "Click a text label, then paint its mask on the text alone: B brush, E eraser, G fill, L lasso, M box, [ ] size, 1–3 kind, N next, Enter right. Drag elsewhere to move the view; Esc leaves."),
             };
             ui.label(RichText::new(name).strong().color(ACCENT));
             ui.label(RichText::new(hint).color(MUTED).size(12.0));
@@ -844,9 +842,18 @@ impl App {
                     ui.spinner();
                 } else {
                     let ai = egui::Button::new(RichText::new("AI pre-annotate").color(Color32::WHITE)).fill(Color32::from_rgb(120, 70, 150)).corner_radius(6.0);
-                    if ui.add(ai).on_hover_text("Run the local models on this page in the background: panels, balloons and text, lines and characters, a second reading to audit, reading order (Ctrl+R). AI menu: steps and all pages.").clicked() {
+                    let resp = ui.add(ai);
+                    // the plan looks for model files: only worked out while the pointer is on it
+                    let resp = resp.on_hover_ui(|ui| {
+                        let plan = self.pipeline_plan();
+                        ui.label(format!("Run the pipeline on this page in the background (Ctrl+R): {}", self.pipeline_summary_text(&plan)));
+                    });
+                    if resp.clicked() {
                         let p = self.page;
                         self.pre_annotate(&[p], &ctx);
+                    }
+                    if ui.small_button("⚙").on_hover_text("Pipeline: which model does what, which steps run").clicked() {
+                        self.pipeline.open = true;
                     }
                 }
                 ui.add_space(6.0);

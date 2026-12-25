@@ -1,19 +1,21 @@
-//! Pre-annotation with the local models in one go. For each page, in order:
+//! Pre-annotation with the local models in one go. You choose which model does each job (AI →
+//! Pipeline…); for each page, in order:
 //!
-//! 1. **Layout**: panels, balloons, text regions and sound effects (Hayai, with instance masks;
-//!    else Koharu layout; else AnimeText text blocks).
-//! 2. **Reading**: charspot reads each text region's crop: its lines (inferred from the
+//! 1. **Layout**: Hayai finds the kinds of label it is chosen for (panels, balloons, text
+//!    regions, sound effects; no masks: those come at the end, for text only).
+//! 2. **Text regions** with AnimeText, when it is chosen for them instead.
+//! 3. **Reading**: charspot reads each text region's crop: its lines (inferred from the
 //!    character boxes and their reading order), their text and one box per character.
-//! 3. **Second reading**: PP-OCR, less accurate, reads every line again so the audit can tell
+//! 4. **Second reading**: PP-OCR, less accurate, reads every line again so the audit can tell
 //!    where two independent models agree and where they differ (its reading becomes an
 //!    alternative, never the text).
-//! 4. **Reading order** suggested inside each parent.
-//! 5. **Text check** (optional, off by default): a language model trained on manga dialogue
+//! 5. **Reading order** suggested inside each parent.
+//! 6. **Text check** (optional, off by default): a language model trained on manga dialogue
 //!    points out characters that look wrong in their sentence (`textcheck.rs`); nothing is
 //!    changed, the audit shows the doubts.
 //!
-//! Each step waits for the previous one (the AI worker and the mask model run in the
-//! background); everything they make is a proposal, one undo step per model run.
+//! Each step waits for the previous one (the AI worker and Hayai run in the background);
+//! everything they make is a proposal, one undo step per model run.
 
 use std::collections::VecDeque;
 
@@ -21,13 +23,63 @@ use super::*;
 use crate::zoo::ZooId;
 use eframe::egui::RichText;
 
-/// Which steps pre-annotation runs (remembered in the settings).
+/// The kinds of label the layout models find.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Find {
+    Panels,
+    Balloons,
+    Regions,
+    Sfx,
+}
+
+impl Find {
+    pub const ALL: [Find; 4] = [Find::Panels, Find::Balloons, Find::Regions, Find::Sfx];
+    pub fn name(self) -> &'static str {
+        match self {
+            Find::Panels => "Panels",
+            Find::Balloons => "Balloons and captions",
+            Find::Regions => "Text regions",
+            Find::Sfx => "Sound effects",
+        }
+    }
+    /// Hayai's class for it.
+    pub fn hayai_class(self) -> &'static str {
+        match self {
+            Find::Panels => "panel",
+            Find::Balloons => "bubble",
+            Find::Regions => "text",
+            Find::Sfx => "onomatopoeia",
+        }
+    }
+    /// The models that can find it.
+    pub fn choices(self) -> &'static [ZooId] {
+        match self {
+            Find::Regions => &[ZooId::HayaiSeg, ZooId::AnimeText],
+            _ => &[ZooId::HayaiSeg],
+        }
+    }
+}
+
+fn hayai() -> Option<ZooId> {
+    Some(ZooId::HayaiSeg)
+}
+
+/// What pre-annotation does and which model does each job (remembered in the settings).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Steps {
-    #[serde(default = "yes")]
-    pub layout: bool,
+    /// The model that finds each kind of label (`None`: not looked for).
+    #[serde(default = "hayai")]
+    pub panels: Option<ZooId>,
+    #[serde(default = "hayai")]
+    pub balloons: Option<ZooId>,
+    #[serde(default = "hayai")]
+    pub regions: Option<ZooId>,
+    #[serde(default = "hayai")]
+    pub sfx: Option<ZooId>,
+    /// charspot reads the text regions into lines, text and characters.
     #[serde(default = "yes")]
     pub read: bool,
+    /// PP-OCR reads every line a second time.
     #[serde(default = "yes")]
     pub second: bool,
     #[serde(default = "yes")]
@@ -42,13 +94,37 @@ pub struct Steps {
 
 impl Default for Steps {
     fn default() -> Self {
-        Steps { layout: true, read: true, second: true, order: true, check: false, fit: true }
+        Steps { panels: hayai(), balloons: hayai(), regions: hayai(), sfx: hayai(), read: true, second: true, order: true, check: false, fit: true }
+    }
+}
+
+impl Steps {
+    pub fn model_for(&self, f: Find) -> Option<ZooId> {
+        match f {
+            Find::Panels => self.panels,
+            Find::Balloons => self.balloons,
+            Find::Regions => self.regions,
+            Find::Sfx => self.sfx,
+        }
+    }
+    pub fn set_model(&mut self, f: Find, z: Option<ZooId>) {
+        match f {
+            Find::Panels => self.panels = z,
+            Find::Balloons => self.balloons = z,
+            Find::Regions => self.regions = z,
+            Find::Sfx => self.sfx = z,
+        }
+    }
+    /// Hayai's classes the pipeline uses it for.
+    pub fn hayai_classes(&self) -> Vec<&'static str> {
+        Find::ALL.into_iter().filter(|f| self.model_for(*f) == Some(ZooId::HayaiSeg)).map(|f| f.hayai_class()).collect()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Layout,
+    Regions,
     Read,
     Second,
     Order,
@@ -58,7 +134,8 @@ pub enum Stage {
 impl Stage {
     fn next(self) -> Option<Stage> {
         match self {
-            Stage::Layout => Some(Stage::Read),
+            Stage::Layout => Some(Stage::Regions),
+            Stage::Regions => Some(Stage::Read),
             Stage::Read => Some(Stage::Second),
             Stage::Second => Some(Stage::Order),
             Stage::Order => Some(Stage::Check),
@@ -68,6 +145,7 @@ impl Stage {
     pub fn name(self) -> &'static str {
         match self {
             Stage::Layout => "finding panels, balloons and text",
+            Stage::Regions => "finding text regions",
             Stage::Read => "reading the lines",
             Stage::Second => "second reading",
             Stage::Order => "reading order",
@@ -76,18 +154,31 @@ impl Stage {
     }
 }
 
-/// The model each step would use on this computer, or why the step is skipped.
+/// What pre-annotation would run on this computer with the chosen steps.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
-    pub layout: Option<ZooId>,
+    /// Hayai's classes it is asked for (it is ready).
+    pub hayai: Vec<&'static str>,
+    /// AnimeText finds the text regions (it is ready).
+    pub anime: bool,
     pub reader: Option<Reader>,
     pub second: Option<Reader>,
-    /// The text check model is converted and ready.
+    /// The text check runs (chosen and ready).
     pub check: bool,
+    /// Chosen but not ready here: (step, model).
+    pub missing: Vec<(String, String)>,
+}
+
+impl Plan {
+    pub fn anything(&self) -> bool {
+        !self.hayai.is_empty() || self.anime || self.reader.is_some() || self.second.is_some() || self.check
+    }
 }
 
 #[derive(Default)]
 pub struct Pipeline {
+    /// The pipeline window is open.
+    pub open: bool,
     queue: VecDeque<String>,
     pub current: Option<(String, Stage)>,
     /// Background work of the current step is running.
@@ -115,16 +206,42 @@ impl App {
         self.cfg().model.enabled && (self.cfg().model.pinned.is_some() || !crate::ocr::find_candidates().is_empty())
     }
 
-    /// What pre-annotation would run here.
+    /// What pre-annotation would run here with the chosen steps.
     pub fn pipeline_plan(&self) -> Plan {
-        let layout = [ZooId::HayaiSeg, ZooId::KoharuLayout, ZooId::AnimeText].into_iter().find(|&z| self.usable(z));
-        let charspot = self.usable(ZooId::Charspot);
-        let ppocr = self.ppocr_usable();
-        // charspot reads the text regions the layout model found; PP-OCR, less accurate, only
-        // reads the lines a second time for the audit
-        let reader = (charspot && layout.is_some()).then_some(Reader::Charspot);
-        let second = (reader.is_some() && ppocr).then_some(Reader::PpOcr);
-        Plan { layout, reader, second, check: self.usable(ZooId::ModernBertChar) }
+        let st = &self.settings.pipeline;
+        let mut plan = Plan::default();
+        for f in Find::ALL {
+            let Some(z) = st.model_for(f) else { continue };
+            if !self.usable(z) {
+                plan.missing.push((f.name().to_string(), z.name().to_string()));
+            } else if z == ZooId::HayaiSeg {
+                plan.hayai.push(f.hayai_class());
+            } else if z == ZooId::AnimeText && f == Find::Regions {
+                plan.anime = true;
+            }
+        }
+        if st.read {
+            if self.usable(ZooId::Charspot) {
+                plan.reader = Some(Reader::Charspot);
+            } else {
+                plan.missing.push(("Lines, text and characters".into(), ZooId::Charspot.name().into()));
+            }
+        }
+        if st.second {
+            if self.ppocr_usable() {
+                plan.second = Some(Reader::PpOcr);
+            } else {
+                plan.missing.push(("Second reading".into(), Reader::PpOcr.name().into()));
+            }
+        }
+        if st.check {
+            if self.usable(ZooId::ModernBertChar) {
+                plan.check = true;
+            } else {
+                plan.missing.push(("Text check".into(), ZooId::ModernBertChar.name().into()));
+            }
+        }
+        plan
     }
 
     /// Pre-annotate these pages (by index) with the local models, one after another.
@@ -134,14 +251,10 @@ impl App {
             return;
         }
         let plan = self.pipeline_plan();
-        if plan.layout.is_none() && plan.reader.is_none() {
-            self.error("No local model is ready: AI → Models… shows what to download or install.");
-            self.models_ui.open = true;
+        if !plan.anything() {
+            self.error("No step of the pipeline can run: choose its models in AI → Pipeline…, and download what is missing in AI → Models….");
+            self.pipeline.open = true;
             return;
-        }
-        if plan.reader.is_none() && self.settings.pipeline.read {
-            let why = if plan.layout.is_none() { "a layout model (Hayai) to find the text regions" } else { "charspot (muscgab/manga-ocr-charspot-base)" };
-            self.flash(format!("Lines and text need {why}: AI → Models… has it. The other steps run now."), ctx);
         }
         let ids: Vec<String> = pages.iter().filter_map(|&i| self.pages().get(i).map(|p| p.page_id.clone())).collect();
         let fresh: Vec<String> = ids.into_iter().filter(|id| !self.pipeline.queue.contains(id) && self.pipeline.current.as_ref().is_none_or(|(c, _)| c != id)).collect();
@@ -156,19 +269,23 @@ impl App {
         let n = fresh.len();
         self.pipeline.queue.extend(fresh);
         let mut what = Vec::new();
-        if let Some(z) = plan.layout.filter(|_| self.settings.pipeline.layout) {
-            what.push(z.name().to_string());
+        if !plan.hayai.is_empty() {
+            what.push(format!("Hayai ({})", plan.hayai.join(", ")));
         }
-        if let Some(r) = plan.reader.filter(|_| self.settings.pipeline.read) {
+        if plan.anime {
+            what.push("AnimeText (text regions)".into());
+        }
+        if let Some(r) = plan.reader {
             what.push(r.name().to_string());
         }
-        if let Some(r) = plan.second.filter(|_| self.settings.pipeline.second) {
+        if let Some(r) = plan.second {
             what.push(format!("{} (second reading)", r.name()));
         }
-        if plan.check && self.settings.pipeline.check {
+        if plan.check {
             what.push("the text check".into());
         }
-        self.flash(format!("Pre-annotating {n} page(s) with {} in the background; keep working meanwhile", what.join(", then ")), ctx);
+        let skipped = if plan.missing.is_empty() { String::new() } else { format!(" (not ready, skipped: {})", plan.missing.iter().map(|(s, m)| format!("{s} with {m}")).collect::<Vec<_>>().join(", ")) };
+        self.flash(format!("Pre-annotating {n} page(s) with {} in the background{skipped}; keep working meanwhile", what.join(", then ")), ctx);
     }
 
     /// Pages no model has looked at yet.
@@ -394,22 +511,15 @@ impl App {
         let steps = self.settings.pipeline.clone();
         let plan = self.pipeline_plan();
         match stage {
-            Stage::Layout if steps.layout => match plan.layout {
-                Some(ZooId::HayaiSeg) => {
-                    self.start_masks(vec![pid.to_string()], super::model_masks::Target::Page, true, ctx);
-                    true
-                }
-                Some(ZooId::KoharuLayout) => {
-                    self.ai_job(idx, ai::JobKind::Layout);
-                    true
-                }
-                Some(ZooId::AnimeText) => {
-                    self.ai_job(idx, ai::JobKind::Blocks);
-                    true
-                }
-                _ => false,
-            },
-            Stage::Read if steps.read => {
+            Stage::Layout if !plan.hayai.is_empty() => {
+                self.find_with_hayai(vec![pid.to_string()], &plan.hayai, ctx);
+                true
+            }
+            Stage::Regions if plan.anime => {
+                self.ai_job(idx, ai::JobKind::Blocks);
+                true
+            }
+            Stage::Read if plan.reader.is_some() => {
                 let page = &self.pages()[idx];
                 let blocks: Vec<(String, [P; 4])> = page
                     .annotations
@@ -471,8 +581,8 @@ impl App {
     pub fn pipeline_menu(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let has = self.cur().is_some();
         let plan = self.pipeline_plan();
-        let ready = plan.layout.is_some() || plan.reader.is_some();
-        if ui.add_enabled(has && ready, egui::Button::new(format!("Pre-annotate this page   {}", self.settings.shortcut("ai_page")))).on_hover_text("Runs the local models below in order on this page").clicked() {
+        let ready = plan.anything();
+        if ui.add_enabled(has && ready, egui::Button::new(format!("Pre-annotate this page   {}", self.settings.shortcut("ai_page")))).on_hover_text("Runs the pipeline's steps in order on this page (AI → Pipeline… chooses them)").clicked() {
             let p = self.page;
             self.pre_annotate(&[p], ctx);
             ui.close();
@@ -485,23 +595,135 @@ impl App {
             self.stop_pipeline();
             ui.close();
         }
-        let step = |ui: &mut Ui, on: &mut bool, what: &str, model: Option<String>| {
-            ui.horizontal(|ui| {
-                ui.checkbox(on, what);
-                match model {
-                    Some(m) => ui.label(RichText::new(m).color(GOOD).size(11.0)),
-                    None => ui.label(RichText::new("no model ready").color(MUTED).size(11.0)),
-                };
-            });
-        };
+        if ui.button("Pipeline: steps and models…").on_hover_text("Which model finds panels, balloons, text regions and sound effects, which steps run, and in what order").clicked() {
+            self.pipeline.open = true;
+            ui.close();
+        }
+        ui.label(RichText::new(self.pipeline_summary(&plan)).color(MUTED).size(11.0));
+    }
+
+    pub fn pipeline_summary_text(&self, plan: &Plan) -> String {
+        self.pipeline_summary(plan)
+    }
+
+    /// One line saying what the pipeline does.
+    fn pipeline_summary(&self, plan: &Plan) -> String {
+        let mut v = Vec::new();
+        if !plan.hayai.is_empty() {
+            v.push(format!("Hayai: {}", plan.hayai.join(", ")));
+        }
+        if plan.anime {
+            v.push("AnimeText: text regions".into());
+        }
+        if plan.reader.is_some() {
+            v.push("charspot: lines".into());
+        }
+        if plan.second.is_some() {
+            v.push("PP-OCR: second reading".into());
+        }
+        if self.settings.pipeline.order {
+            v.push("reading order".into());
+        }
+        if plan.check {
+            v.push("text check".into());
+        }
+        if v.is_empty() { "Nothing to run: choose steps in Pipeline…".into() } else { v.join(" → ") }
+    }
+
+    /// The pipeline window: each step in its order, the model that does it (or off), and whether
+    /// that model is ready on this computer.
+    pub(super) fn pipeline_window(&mut self, ctx: &egui::Context) {
+        if !self.pipeline.open {
+            return;
+        }
+        let mut open = true;
         let mut s = self.settings.pipeline.clone();
-        ui.label(RichText::new("Steps").color(MUTED).size(11.0));
-        step(ui, &mut s.layout, "Panels, balloons, text regions", plan.layout.map(|z| z.name().to_string()));
-        step(ui, &mut s.read, "Lines, text, characters (from each text region)", plan.reader.map(|r| r.name().to_string()));
-        step(ui, &mut s.second, "Second reading (to audit)", plan.second.map(|r| format!("{} (less accurate: compared, never used as the text)", r.name())));
-        step(ui, &mut s.order, "Reading order", Some("rules".into()));
-        step(ui, &mut s.check, "Text check (optional)", plan.check.then(|| "ModernBERT manga characters".to_string()));
-        step(ui, &mut s.fit, "Fit the models' line and character boxes to the ink", Some("as they arrive".into()));
+        let plan = self.pipeline_plan();
+        let mut models = false;
+        egui::Window::new("Pre-annotation pipeline").open(&mut open).default_width(640.0).default_pos([220.0, 90.0]).show(ctx, |ui| {
+            ui.label(RichText::new("The steps run in this order on each page; every result is a proposal you review. Instance masks are not part of it: they come at the end, for text only (Mask tab or the Masks review pass).").color(MUTED).size(11.0));
+            ui.add_space(4.0);
+            let ready = |app: &App, z: ZooId| app.usable(z);
+            let status = |ui: &mut Ui, ok: bool, what: &str| {
+                if ok {
+                    ui.label(RichText::new(format!("✔ {what}")).color(GOOD).size(11.0));
+                } else {
+                    ui.label(RichText::new(format!("✖ {what} is not ready")).color(WARN).size(11.0));
+                }
+            };
+            egui::Grid::new("pipeline-steps").num_columns(3).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
+                ui.label(RichText::new("1. Layout").strong());
+                ui.label(RichText::new("Which model finds each kind of label").color(MUTED).size(11.0));
+                ui.end_row();
+                for f in Find::ALL {
+                    ui.label(format!("    {}", f.name()));
+                    let cur = s.model_for(f);
+                    let mut pick = cur;
+                    egui::ComboBox::from_id_salt(("find", f.name())).width(230.0).selected_text(cur.map(|z| z.name()).unwrap_or("off")).show_ui(ui, |ui| {
+                        for &z in f.choices() {
+                            ui.selectable_value(&mut pick, Some(z), z.name());
+                        }
+                        ui.selectable_value(&mut pick, None, "off");
+                    });
+                    if pick != cur {
+                        s.set_model(f, pick);
+                    }
+                    match cur {
+                        Some(z) => status(ui, ready(self, z), z.name()),
+                        None => {
+                            ui.label("");
+                        }
+                    }
+                    ui.end_row();
+                }
+                ui.label(RichText::new("2. Lines, text and characters").strong());
+                ui.checkbox(&mut s.read, "charspot reads each text region").on_hover_text("Lines come from the character boxes and their reading order");
+                if s.read {
+                    status(ui, ready(self, ZooId::Charspot), ZooId::Charspot.name());
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+                ui.label("    Fit the boxes to the ink");
+                ui.checkbox(&mut s.fit, "as they arrive").on_hover_text("Line and character boxes from the models grow over clipped strokes or shrink to them");
+                ui.label("");
+                ui.end_row();
+                ui.label(RichText::new("3. Second reading").strong());
+                ui.checkbox(&mut s.second, "PP-OCR reads every line again").on_hover_text("Less accurate: its reading is compared and offered, never used as the text");
+                if s.second {
+                    status(ui, plan.second.is_some(), Reader::PpOcr.name());
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+                ui.label(RichText::new("4. Reading order").strong());
+                ui.checkbox(&mut s.order, "suggested by rules inside each parent");
+                ui.label("");
+                ui.end_row();
+                ui.label(RichText::new("5. Text check").strong());
+                ui.checkbox(&mut s.check, "ModernBERT doubts unlikely characters").on_hover_text("Optional; needs its own model, converted once");
+                if s.check {
+                    status(ui, ready(self, ZooId::ModernBertChar), ZooId::ModernBertChar.name());
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Runs: {}", self.pipeline_summary(&plan))).size(11.5));
+            ui.horizontal(|ui| {
+                if !plan.missing.is_empty() && ui.button("Models… (download or convert what is missing)").clicked() {
+                    models = true;
+                }
+                if ui.button("Back to the default pipeline").clicked() {
+                    s = Steps::default();
+                }
+            });
+        });
+        if models {
+            self.models_ui.open = true;
+        }
+        self.pipeline.open = open;
         if s != self.settings.pipeline {
             self.settings.pipeline = s;
             self.settings.save();

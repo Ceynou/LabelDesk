@@ -136,12 +136,12 @@ fn reading_order_splits_into_columns_and_rows() {
     let c = |t: &str, x: f64, y: f64| SpotChar { text: t.into(), bbox: [x, y, x + 30.0, y + 30.0], score: 0.9 };
     // two vertical columns, right one first
     let v = vec![c("ど", 120.0, 10.0), c("う", 120.0, 50.0), c("し", 120.0, 90.0), c("こ", 60.0, 10.0), c("こ", 60.0, 50.0)];
-    let (vertical, lines) = zoo::group_lines(&v);
+    let (vertical, lines) = zoo::group_lines(&v, 0.6);
     assert!(vertical);
     assert_eq!(lines, vec![vec![0, 1, 2], vec![3, 4]]);
     // two horizontal rows
     let h = vec![c("a", 10.0, 10.0), c("b", 45.0, 10.0), c("c", 80.0, 10.0), c("d", 10.0, 60.0), c("e", 45.0, 60.0)];
-    let (vertical, lines) = zoo::group_lines(&h);
+    let (vertical, lines) = zoo::group_lines(&h, 0.6);
     assert!(!vertical);
     assert_eq!(lines, vec![vec![0, 1, 2], vec![3, 4]]);
 }
@@ -197,7 +197,6 @@ fn text_masks_give_lines_their_ink() {
 #[test]
 fn zoo_jobs_ask_for_the_right_model() {
     assert_eq!(JobKind::Blocks.zoo_model(Reader::PpOcr), Some(zoo::ZooId::AnimeText));
-    assert_eq!(JobKind::Layout.zoo_model(Reader::PpOcr), Some(zoo::ZooId::KoharuLayout));
     let rec = JobKind::Recognize { annotation_id: "a".into(), quad: bx(0.0, 0.0, 1.0, 1.0), target_size: [1, 1], rectified: false };
     assert_eq!(rec.zoo_model(Reader::PpOcr), None, "PP-OCR reads by default");
     assert_eq!(rec.zoo_model(Reader::Charspot), Some(zoo::ZooId::Charspot));
@@ -272,8 +271,9 @@ fn old_model_settings_still_load() {
     let o: zoo::Options = serde_json::from_str(old).unwrap();
     assert_eq!(o.backend(zoo::ZooId::AnimeText), crate::engine::Backend::NcnnGpu);
     assert_eq!(o.backend(zoo::ZooId::HayaiSeg), crate::engine::Backend::Onnx, "Hayai starts on the processor");
-    assert_eq!(o.backends.len(), 2);
+    assert_eq!(o.backends.len(), 1, "Koharu layout and BiRefNet are gone");
     assert!((o.hayai_threshold - 0.25).abs() < 1e-6);
+    assert_eq!(o.tune, zoo::Tuning::default(), "advanced settings start at their defaults");
 }
 
 /// The real text check, when it is converted on this computer: a planted look-alike is found
