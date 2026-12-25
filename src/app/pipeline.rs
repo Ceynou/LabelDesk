@@ -54,8 +54,8 @@ impl Find {
     /// The models that can find it.
     pub fn choices(self) -> &'static [ZooId] {
         match self {
-            Find::Regions => &[ZooId::HayaiSeg, ZooId::AnimeText],
-            _ => &[ZooId::HayaiSeg],
+            Find::Regions => &[ZooId::HayaiSegL, ZooId::HayaiSeg, ZooId::AnimeText],
+            _ => &[ZooId::HayaiSegL, ZooId::HayaiSeg],
         }
     }
 }
@@ -115,15 +115,21 @@ impl Steps {
             Find::Sfx => self.sfx = z,
         }
     }
-    /// Hayai's classes the pipeline uses it for.
-    pub fn hayai_classes(&self) -> Vec<&'static str> {
-        Find::ALL.into_iter().filter(|f| self.model_for(*f) == Some(ZooId::HayaiSeg)).map(|f| f.hayai_class()).collect()
+    /// The classes the pipeline uses this Hayai for.
+    pub fn hayai_classes(&self, id: ZooId) -> Vec<&'static str> {
+        Find::ALL.into_iter().filter(|f| self.model_for(*f) == Some(id)).map(|f| f.hayai_class()).collect()
+    }
+    /// Each Hayai the pipeline uses, with its classes.
+    pub fn hayai_groups(&self) -> Vec<(ZooId, Vec<&'static str>)> {
+        [ZooId::HayaiSegL, ZooId::HayaiSeg].into_iter().map(|z| (z, self.hayai_classes(z))).filter(|g| !g.1.is_empty()).collect()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Layout,
+    /// The second Hayai, when panels and text are found by different sizes.
+    Layout2,
     Regions,
     Read,
     Second,
@@ -134,7 +140,8 @@ pub enum Stage {
 impl Stage {
     fn next(self) -> Option<Stage> {
         match self {
-            Stage::Layout => Some(Stage::Regions),
+            Stage::Layout => Some(Stage::Layout2),
+            Stage::Layout2 => Some(Stage::Regions),
             Stage::Regions => Some(Stage::Read),
             Stage::Read => Some(Stage::Second),
             Stage::Second => Some(Stage::Order),
@@ -144,7 +151,7 @@ impl Stage {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Stage::Layout => "finding panels, balloons and text",
+            Stage::Layout | Stage::Layout2 => "finding panels, balloons and text",
             Stage::Regions => "finding text regions",
             Stage::Read => "reading the lines",
             Stage::Second => "second reading",
@@ -157,8 +164,8 @@ impl Stage {
 /// What pre-annotation would run on this computer with the chosen steps.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
-    /// Hayai's classes it is asked for (it is ready).
-    pub hayai: Vec<&'static str>,
+    /// Each Hayai that runs (it is ready) and the classes it is asked for.
+    pub hayai: Vec<(ZooId, Vec<&'static str>)>,
     /// AnimeText finds the text regions (it is ready).
     pub anime: bool,
     pub reader: Option<Reader>,
@@ -214,8 +221,11 @@ impl App {
             let Some(z) = st.model_for(f) else { continue };
             if !self.usable(z) {
                 plan.missing.push((f.name().to_string(), z.name().to_string()));
-            } else if z == ZooId::HayaiSeg {
-                plan.hayai.push(f.hayai_class());
+            } else if z.is_hayai() {
+                match plan.hayai.iter_mut().find(|g| g.0 == z) {
+                    Some(g) => g.1.push(f.hayai_class()),
+                    None => plan.hayai.push((z, vec![f.hayai_class()])),
+                }
             } else if z == ZooId::AnimeText && f == Find::Regions {
                 plan.anime = true;
             }
@@ -269,8 +279,8 @@ impl App {
         let n = fresh.len();
         self.pipeline.queue.extend(fresh);
         let mut what = Vec::new();
-        if !plan.hayai.is_empty() {
-            what.push(format!("Hayai ({})", plan.hayai.join(", ")));
+        for (z, c) in &plan.hayai {
+            what.push(format!("{} ({})", z.name(), c.join(", ")));
         }
         if plan.anime {
             what.push("AnimeText (text regions)".into());
@@ -290,9 +300,11 @@ impl App {
 
     /// Pages no model has looked at yet.
     pub fn pre_annotate_todo(&mut self, ctx: &egui::Context) {
-        let todo: Vec<usize> = (0..self.pages().len()).filter(|&i| self.pages()[i].inference_runs.iter().all(|r| !matches!(r.scope, RunScope::Page))).collect();
+        // a page with no label at all is to do, even if a model looked at it before (its labels
+        // may have been deleted)
+        let todo: Vec<usize> = (0..self.pages().len()).filter(|&i| self.pages()[i].annotations.iter().all(|a| a.level == Level::Page)).collect();
         if todo.is_empty() {
-            self.flash("Every page was pre-annotated already (use “this page” to run the models again on one)", ctx);
+            self.flash("Every page has labels already (use “this page” to run the models again on one)", ctx);
             return;
         }
         self.pre_annotate(&todo, ctx);
@@ -512,7 +524,13 @@ impl App {
         let plan = self.pipeline_plan();
         match stage {
             Stage::Layout if !plan.hayai.is_empty() => {
-                self.find_with_hayai(vec![pid.to_string()], &plan.hayai, ctx);
+                let (z, c) = plan.hayai[0].clone();
+                self.find_with_hayai(z, vec![pid.to_string()], &c, ctx);
+                true
+            }
+            Stage::Layout2 if plan.hayai.len() > 1 => {
+                let (z, c) = plan.hayai[1].clone();
+                self.find_with_hayai(z, vec![pid.to_string()], &c, ctx);
                 true
             }
             Stage::Regions if plan.anime => {
@@ -587,7 +605,7 @@ impl App {
             self.pre_annotate(&[p], ctx);
             ui.close();
         }
-        if ui.add_enabled(has && ready, egui::Button::new("Pre-annotate every page not done yet")).clicked() {
+        if ui.add_enabled(has && ready, egui::Button::new("Pre-annotate every page without labels")).clicked() {
             self.pre_annotate_todo(ctx);
             ui.close();
         }
@@ -609,8 +627,8 @@ impl App {
     /// One line saying what the pipeline does.
     fn pipeline_summary(&self, plan: &Plan) -> String {
         let mut v = Vec::new();
-        if !plan.hayai.is_empty() {
-            v.push(format!("Hayai: {}", plan.hayai.join(", ")));
+        for (z, c) in &plan.hayai {
+            v.push(format!("{}: {}", if *z == ZooId::HayaiSegL { "Hayai L" } else { "Hayai M" }, c.join(", ")));
         }
         if plan.anime {
             v.push("AnimeText: text regions".into());

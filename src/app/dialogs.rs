@@ -271,9 +271,13 @@ impl App {
             ui.separator();
             App::reading_settings(ui, &mut cfg);
             ui.separator();
-            ui.heading("Model");
+            ui.heading("AI");
             ui.checkbox(&mut cfg.model.enabled, "Use AI pre-annotation in this project");
-            ui.checkbox(&mut cfg.model.auto_run_on_import, "Run it automatically on imported pages");
+            ui.checkbox(&mut cfg.model.auto_run_on_import, "Pre-annotate imported pages automatically").on_hover_text("Runs the pipeline (AI → Pipeline…) on each new page");
+            ui.label(RichText::new("Which models run, and their settings, are chosen per computer in AI → Pipeline… and AI → Models….").color(MUTED).size(11.0));
+            // the one model a project pins: the second reader, so its readings stay comparable
+            egui::CollapsingHeader::new("Second reader version (PP-OCR)").id_salt("ppocr-pin").show(ui, |ui| {
+            ui.label(RichText::new("The project keeps reading lines a second time with the same PP-OCR version, so second readings stay comparable across pages. Switch only on purpose; existing labels are not changed.").color(MUTED).size(11.0));
             let cands = crate::ocr::find_candidates();
             match &cfg.model.pinned {
                 Some(m) => {
@@ -304,6 +308,7 @@ impl App {
                         }
                     }
                 }
+            });
             });
 
             ui.separator();

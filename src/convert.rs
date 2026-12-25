@@ -19,6 +19,7 @@ use crate::zoo::{self, ZooId};
 
 pub const EXPORT_SCRIPT: &str = include_str!("../convert/export_koharu.py");
 pub const EXPORT_BERT: &str = include_str!("../convert/export_modernbert.py");
+pub const EXPORT_BIREFNET: &str = include_str!("../convert/export_birefnet.py");
 pub const HISAM_COMMIT: &str = "69009434d4dba5541f228d8f5acb0754c333d417";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,8 +227,9 @@ fn ensure_python(id: ZooId, o: &zoo::Options, state: &Mutex<State>, cancel: &std
         runtime::run_with_timeout(c, std::time::Duration::from_secs(120)).map(|o| o.0 == Some(0)).unwrap_or(false)
     };
     const CPU: &str = "https://download.pytorch.org/whl/cpu";
-    if id == ZooId::ModernBertChar {
-        // a text model: PyTorch alone, written out in the exporter itself
+    if matches!(id, ZooId::ModernBertChar | ZooId::BiRefNet) {
+        // PyTorch alone: the text check is written out in its exporter, BiRefNet's own code
+        // needs nothing else
         if !have("torch") {
             run(state, cancel, pip(&["torch", "--index-url", CPU]), "Installing PyTorch (processor build, about 300 MB)")?;
         }
@@ -312,7 +314,11 @@ fn convert(id: ZooId, target: Target, o: &zoo::Options, state: &Mutex<State>, ca
             _ => {}
         }
         let py = ensure_python(id, o, state, cancel)?;
-        let (name, text) = if id == ZooId::ModernBertChar { ("export_modernbert.py", EXPORT_BERT) } else { ("export_koharu.py", EXPORT_SCRIPT) };
+        let (name, text) = match id {
+            ZooId::ModernBertChar => ("export_modernbert.py", EXPORT_BERT),
+            ZooId::BiRefNet => ("export_birefnet.py", EXPORT_BIREFNET),
+            _ => ("export_koharu.py", EXPORT_SCRIPT),
+        };
         let script = runtime::data_dir().join("converter").join(name);
         std::fs::create_dir_all(script.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&script, text).map_err(|e| e.to_string())?;
@@ -324,6 +330,10 @@ fn convert(id: ZooId, target: Target, o: &zoo::Options, state: &Mutex<State>, ca
         c.arg("-I").arg(&script);
         let source = |role: &str| l.sources.iter().find(|(r, _)| r == role).map(|(_, p)| p.clone()).ok_or(format!("{role} missing"));
         let tools = match id {
+            ZooId::BiRefNet => {
+                c.arg("--repo").arg(&l.snapshot).arg("--variant").arg("glyph");
+                serde_json::json!({"exporter": "export_birefnet.py", "code": "the model's own modeling.py", "variant": "glyph", "input": "fixed 384x384, raw RGB 0-255"})
+            }
             ZooId::ModernBertChar => {
                 c.arg("--weights").arg(&weights).arg("--config").arg(source("config")?).arg("--rtd").arg(source("rtd_head")?);
                 serde_json::json!({"exporter": "export_modernbert.py", "implementation": "plain PyTorch, compared with transformers when installed", "precision": "float32", "outputs": ["target_logp", "top_logp", "top_ids", "rtd"]})

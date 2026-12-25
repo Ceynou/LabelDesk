@@ -162,7 +162,7 @@ annotation ids to the doubtful characters, each `{at, found, suggest, p_found, p
 the transcribed and the suggested character there, hidden; `rtd`: its replaced-token score).
 Transcriptions confirmed on the transcription sheet carry
 `checks.transcription` with `source` = `checked on the transcription sheet` and `batch` = true.
-Instance masks (Mask tool, Mask tab, the last review pass, or the Hayai segmentation model) are
+Instance masks (Mask tool, Mask tab, the last review pass, or the BiRefNet text mask model, which sees a picture of the page's text boxes alone) are
 saved as `masks/<label>-<role>-<hash>.png`, cropped to their pixels and to the label's own
 shape; only text labels (lines, words, regions without lines) get them. Roles are `ink` (text
 pixels), `occlusion` (what covers the text) and `text_region`; `area` (the whole shape of a

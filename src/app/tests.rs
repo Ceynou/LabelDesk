@@ -1089,84 +1089,97 @@ fn instance(label: &str, b: [u32; 4], fill: impl Fn(u32, u32) -> bool) -> crate:
 }
 
 #[test]
-fn hayai_instances_become_text_masks_and_chosen_proposals() {
-    use super::model_masks::{Found, Target, Use, apply};
+fn hayai_proposes_only_the_chosen_classes() {
+    use super::model_masks::{Found, apply_found};
     let h = H::new("hayai");
-    let root = h.app.store.as_ref().unwrap().root.clone();
     let cfg = h.app.cfg();
     let mut page = h.page().clone();
     let line = page.annotations.iter().find(|a| a.level == Level::Line && a.text() == "いらっしゃいませ").unwrap().clone();
-    let mid = { let (a, b) = line.geometry.bounds(); [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0] };
-    let balloon = page.annotations.iter().find(|a| a.level == Level::Container && a.geometry.contains(mid, 1.0)).cloned().expect("the line's balloon");
     let (lo, hi) = line.geometry.bounds();
-    let (blo, bhi) = balloon.geometry.bounds();
-    // text pixels: every other column across a band wider than the line
     let text = instance("text", [lo[0] as u32 - 20, lo[1] as u32, hi[0] as u32 + 20, hi[1] as u32], |x, _| x % 2 == 0);
-    let bubble = instance("bubble", [blo[0] as u32, blo[1] as u32, bhi[0] as u32, bhi[1] as u32], |_, _| true);
     let stray = instance("panel", [5, 5, 30, 30], |_, _| true);
     let model = crate::ocr::ModelRef { adapter: "zoo".into(), name: "hayai-test".into(), provider: "test".into(), repo: "test/hayai".into(), version: "1".into(), revision: "abc".into(), artifacts: Vec::new(), runtime: "test".into() };
-    let found = Found { sha256: "x".into(), options: Default::default(), instances: Arc::new(vec![text, bubble, stray]), model, config: Default::default() };
-    let n_before = page.annotations.len();
-    let out = apply(&mut page, &cfg, "you", "now", &root, &found, &Target::Page, &Use::masks());
-    assert!(out.masks >= 1, "{} {:?}", out.masks, page.get(&line.id).map(|a| a.masks.clone()));
-    assert_eq!(page.annotations.len(), n_before, "nothing new without asking");
-    let l = page.get(&line.id).unwrap();
-    let m = l.masks.iter().find(|m| m.role == "ink").expect("the line has its text pixels");
-    assert!(m.offset[0] as f64 >= lo[0] - 1.0 && (m.offset[0] + m.size[0]) as f64 <= hi[0] + 1.0, "clipped to the line: {m:?}");
-    assert_eq!(l.provenance.fields.get("masks"), Some(&FieldState::Proposed));
-    let b = page.get(&balloon.id).unwrap();
-    assert!(b.masks.is_empty(), "only text gets masks, not the balloon");
-    assert!(root.join(&m.path).exists());
-    assert_eq!(page.inference_runs.last().unwrap().config.get("masks_made"), Some(&serde_json::json!(out.masks)));
-    // a mask a person checked is kept
-    let checked = m.clone();
-    crate::assist::set_check(page.get_mut(&line.id).unwrap(), "masks", CheckState::Confirmed, "you", "now", "", false);
-    let found2 = Found { instances: Arc::new(vec![instance("text", [lo[0] as u32, lo[1] as u32, hi[0] as u32, hi[1] as u32], |_, _| true)]), ..found.clone() };
-    let out = apply(&mut page, &cfg, "you", "now", &root, &found2, &Target::Labels(vec![line.id.clone()]), &Use::masks());
-    assert_eq!((out.masks, out.kept), (0, 1));
-    assert_eq!(page.get(&line.id).unwrap().masks[0], checked);
+    let found = Found { sha256: "x".into(), options: Default::default(), instances: Arc::new(vec![text, stray]), model, config: Default::default() };
+    let regions = page.annotations.iter().filter(|a| a.level == Level::Region).count();
     // used for panels only: the panel nobody drew is added, the text block is not, no masks
-    let before = page.clone();
-    let out = apply(&mut page, &cfg, "you", "now", &root, &found, &Target::Page, &Use::find(&["panel"]));
-    assert_eq!((out.added, out.masks), (1, 0), "the stray panel only");
+    let out = apply_found(&mut page, &cfg, "you", "now", &found, &["panel".to_string()]);
+    assert_eq!(out.added, 1, "the stray panel only");
     let p = page.annotations.iter().find(|a| a.level == Level::Panel && a.geometry.bounds().0[0] < 10.0).expect("the new panel");
-    assert_eq!(p.provenance.origin, Origin::Ai);
-    assert!(p.masks.is_empty());
-    assert_eq!(page.annotations.iter().filter(|a| a.level == Level::Region).count(), before.annotations.iter().filter(|a| a.level == Level::Region).count());
+    assert!(p.provenance.origin == Origin::Ai && p.masks.is_empty());
+    assert_eq!(page.annotations.iter().filter(|a| a.level == Level::Region).count(), regions);
     // used for text regions too: the text block becomes a region
-    let out = apply(&mut page, &cfg, "you", "now", &root, &found, &Target::Page, &Use::find(&["panel", "text"]));
+    let out = apply_found(&mut page, &cfg, "you", "now", &found, &["panel".to_string(), "text".to_string()]);
     assert_eq!(out.added, 1, "the text block as a region (the panel is there already)");
-    assert!(page.annotations.iter().any(|a| a.level == Level::Region && a.provenance.origin == Origin::Ai));
 }
 
-/// Hayai itself on the sample page, when it and ONNX Runtime are on this computer.
 #[test]
-fn hayai_masks_the_sample_page() {
-    use super::model_masks::{Found, Target, Use, apply};
+fn text_masks_look_at_the_text_boxes_alone() {
+    use super::model_masks::{Target, TextMasks, apply_masks, mask_job};
+    let h = H::new("textmask");
+    let root = h.app.store.as_ref().unwrap().root.clone();
+    let mut page = h.page().clone();
+    // the picture the mask model sees: the page inside the text boxes, white elsewhere
+    let s = h.app.store.as_ref().unwrap();
+    let img = crate::util::open_image(&s.image_path(s.entry(&page.page_id).unwrap())).unwrap().to_rgba8();
+    let job = mask_job(&page, &Target::Page);
+    assert!(!job.targets.is_empty() && job.targets.iter().all(|(id, _)| page.get(id).is_some_and(|a| crate::assist::takes_masks(&page, a))));
+    let only = crate::zoo::text_only(&img, &job.boxes);
+    let balloon = page.annotations.iter().find(|a| a.level == Level::Container).unwrap();
+    let inside_text = |x: u32, y: u32| job.boxes.iter().any(|g| g.contains([x as f64 + 0.5, y as f64 + 0.5], 0.5));
+    let (blo, _) = balloon.geometry.bounds();
+    let (x, y) = (blo[0] as u32 + 2, (blo[1] as u32 + 2).min(img.height() - 1));
+    if !inside_text(x, y) {
+        assert_eq!(only.get_pixel(x, y).0, [255, 255, 255, 255], "outside the text boxes is white");
+    }
+    let line = page.annotations.iter().find(|a| a.level == Level::Line && a.text() == "いらっしゃいませ").unwrap().clone();
+    let c = line.geometry.bounds();
+    let (cx, cy) = (((c.0[0] + c.1[0]) / 2.0) as u32, ((c.0[1] + c.1[1]) / 2.0) as u32);
+    assert_eq!(only.get_pixel(cx, cy), img.get_pixel(cx, cy), "inside them the page is kept");
+    // a made-up answer reaching past the line: only what is inside the line is kept
+    let (lo, hi) = (c.0, c.1);
+    let (x0, y0) = (lo[0] as u32 - 10, lo[1] as u32);
+    let (w, hh) = ((hi[0] - lo[0]) as u32 + 20, (hi[1] - lo[1]) as u32);
+    let mk = image::GrayImage::from_fn(w, hh, |x, _| image::Luma([if x % 2 == 0 { 255 } else { 0 }]));
+    let model = crate::ocr::ModelRef { adapter: "zoo".into(), name: "birefnet-test".into(), provider: "test".into(), repo: "test/birefnet".into(), version: "1".into(), revision: "abc".into(), artifacts: Vec::new(), runtime: "test".into() };
+    let tm = TextMasks { sha256: "x".into(), model: model.clone(), config: Default::default(), masks: vec![(line.id.clone(), [x0, y0], mk.clone())] };
+    let out = apply_masks(&mut page, "you", "now", &root, &tm);
+    assert_eq!(out.masks, 1);
+    let m = page.get(&line.id).unwrap().masks.iter().find(|m| m.role == "ink").unwrap().clone();
+    assert!(m.offset[0] as f64 >= lo[0] - 1.0 && (m.offset[0] + m.size[0]) as f64 <= hi[0] + 1.0, "clipped to the line: {m:?}");
+    assert_eq!(page.get(&line.id).unwrap().provenance.fields.get("masks"), Some(&FieldState::Proposed));
+    assert!(page.annotations.iter().filter(|a| matches!(a.level, Level::Panel | Level::Container)).all(|a| a.masks.is_empty()));
+    // a mask a person checked is kept, and the job leaves it out
+    crate::assist::set_check(page.get_mut(&line.id).unwrap(), "masks", CheckState::Confirmed, "you", "now", "", false);
+    let out = apply_masks(&mut page, "you", "now", &root, &TextMasks { sha256: "x".into(), model, config: Default::default(), masks: vec![(line.id.clone(), [x0, y0], mk)] });
+    assert_eq!((out.masks, out.kept), (0, 1));
+    assert!(mask_job(&page, &Target::Page).targets.iter().all(|(id, _)| *id != line.id));
+}
+
+/// BiRefNet itself on the sample page, when it is converted on this computer.
+#[test]
+fn birefnet_masks_the_sample_page() {
+    use super::model_masks::{Target, apply_masks, mask_job, text_masks};
     let o = crate::zoo::Options::default();
-    if crate::runtime::locate(crate::runtime::Component::OnnxRuntime, None).is_none() || crate::zoo::locate(crate::zoo::ZooId::HayaiSeg, &o).is_err() {
-        eprintln!("Hayai or ONNX Runtime not here; skipping");
+    let ready = crate::zoo::locate(crate::zoo::ZooId::BiRefNet, &o).map(|l| l.files.onnx.is_some()).unwrap_or(false);
+    if crate::runtime::locate(crate::runtime::Component::OnnxRuntime, None).is_none() || !ready {
+        eprintln!("BiRefNet not converted here; skipping");
         return;
     }
-    let h = H::new("hayai-real");
+    let h = H::new("birefnet-real");
     let s = h.app.store.as_ref().unwrap();
     let e = s.entry(&h.page().page_id).unwrap().clone();
     let img = crate::util::open_image(&s.image_path(&e)).unwrap().to_rgba8();
-    let mut m = crate::zoo::HayaiSeg::load(&o).unwrap();
-    let inst = m.detect(&img).unwrap();
-    let count = |l: &str| inst.iter().filter(|i| i.label == l).count();
-    assert!(count("panel") >= 3 && count("bubble") >= 2 && count("text") >= 2, "{:?}", inst.iter().map(|i| (&i.label, i.score)).collect::<Vec<_>>());
-    let found = Found { sha256: e.sha256.clone(), options: o.clone(), instances: Arc::new(inst), model: m.model.clone(), config: m.config() };
     let mut page = h.page().clone();
-    let out = apply(&mut page, &h.app.cfg(), "you", "now", &s.root, &found, &Target::Page, &Use::masks());
-    assert!(out.masks >= 3, "{}", out.masks);
-    assert!(page.annotations.iter().filter(|a| matches!(a.level, Level::Panel | Level::Container)).all(|a| a.masks.is_empty()), "only text gets masks");
-    let line = page.annotations.iter().find(|a| a.level == Level::Line && a.text() == "いらっしゃいませ").unwrap();
-    let ink = line.masks.iter().find(|m| m.role == "ink").expect("the line's text pixels");
-    let (lo, hi) = line.geometry.bounds();
+    let line = page.annotations.iter().find(|a| a.level == Level::Line && a.text() == "いらっしゃいませ").unwrap().id.clone();
+    let tm = text_masks(&o, &img, &e.sha256, &mask_job(&page, &Target::Labels(vec![line.clone()]))).unwrap();
+    let out = apply_masks(&mut page, "you", "now", &s.root, &tm);
+    assert_eq!(out.masks, 1);
+    let a = page.get(&line).unwrap();
+    let ink = a.masks.iter().find(|m| m.role == "ink").expect("the line's letters");
+    let (lo, hi) = a.geometry.bounds();
     let px = image::open(s.root.join(&ink.path)).unwrap().to_luma8().pixels().filter(|p| p[0] > 0).count() as f64;
     let share = px / ((hi[0] - lo[0]) * (hi[1] - lo[1]));
-    assert!(share > 0.05 && share < 0.6, "text pixels, not the whole box: {share:.2}");
+    assert!(share > 0.03 && share < 0.6, "letters, not the whole box: {share:.2}");
 }
 
 /// Pre-annotation with every local model in one go, then a second reading to audit (skipped
@@ -1183,7 +1196,7 @@ fn pre_annotation_runs_the_local_models_in_order() {
     h.app.page = 0;
     h.app.op(|p, _, _, _| p.annotations.clear());
     let plan = h.app.pipeline_plan();
-    assert_eq!((plan.hayai.clone(), plan.anime, plan.reader, plan.second), (vec!["panel", "bubble", "text", "onomatopoeia"], false, Some(Reader::Charspot), Some(Reader::PpOcr)));
+    assert_eq!((plan.hayai.clone(), plan.anime, plan.reader, plan.second), (vec![(crate::zoo::ZooId::HayaiSeg, vec!["panel", "bubble", "text", "onomatopoeia"])], false, Some(Reader::Charspot), Some(Reader::PpOcr)));
     let ctx = h.ctx.clone();
     h.app.pre_annotate(&[0], &ctx);
     assert!(h.app.pipeline.busy());
@@ -1419,17 +1432,22 @@ fn the_least_sure_lines_come_first() {
 fn the_pipeline_uses_each_model_for_what_it_is_chosen_for() {
     let mut h = H::new("pipe-choice");
     let mut st = pipeline::Steps::default();
-    assert_eq!(st.hayai_classes(), vec!["panel", "bubble", "text", "onomatopoeia"]);
+    let (m, l) = (crate::zoo::ZooId::HayaiSeg, crate::zoo::ZooId::HayaiSegL);
+    assert_eq!(st.hayai_classes(m), vec!["panel", "bubble", "text", "onomatopoeia"]);
     // Hayai for panels only, AnimeText for the text regions, no sound effects
     st.set_model(pipeline::Find::Balloons, None);
     st.set_model(pipeline::Find::Sfx, None);
     st.set_model(pipeline::Find::Regions, Some(crate::zoo::ZooId::AnimeText));
-    assert_eq!(st.hayai_classes(), vec!["panel"]);
+    assert_eq!(st.hayai_classes(m), vec!["panel"]);
+    // the large Hayai for balloons: two Hayai runs, each for its own classes
+    st.set_model(pipeline::Find::Balloons, Some(l));
+    assert_eq!(st.hayai_groups(), vec![(l, vec!["bubble"]), (m, vec!["panel"])]);
+    st.set_model(pipeline::Find::Balloons, None);
     h.app.settings.pipeline = st.clone();
     let plan = h.app.pipeline_plan();
     let o = crate::zoo::Options::default();
     if crate::zoo::locate(crate::zoo::ZooId::HayaiSeg, &o).is_ok() {
-        assert_eq!(plan.hayai, vec!["panel"]);
+        assert_eq!(plan.hayai, vec![(m, vec!["panel"])]);
     } else {
         assert!(plan.missing.iter().any(|(s, _)| s == "Panels"), "{:?}", plan.missing);
     }
@@ -1437,7 +1455,7 @@ fn the_pipeline_uses_each_model_for_what_it_is_chosen_for() {
     let back: pipeline::Steps = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
     assert_eq!(back, st);
     let old: pipeline::Steps = serde_json::from_str(r#"{"layout":true,"read":true,"second":true,"order":true}"#).unwrap();
-    assert_eq!(old.hayai_classes().len(), 4);
+    assert_eq!(old.hayai_classes(m).len(), 4);
     // the window opens from the AI menu's button
     h.app.pipeline.open = true;
     h.frame(vec![]);
@@ -1482,4 +1500,21 @@ fn advanced_model_settings_are_used_and_recorded() {
     if let Ok(m) = crate::zoo::Charspot::load(&o) {
         assert!((m.line_gap - 0.9).abs() < 1e-9);
     }
+}
+
+#[test]
+fn a_page_whose_labels_were_all_deleted_is_to_do_again() {
+    let mut h = H::new("todo");
+    // every page has a page-wide run recorded, but the first one lost all its labels
+    h.app.op(|p, _, _, _| {
+        p.annotations.retain(|a| a.level == Level::Page);
+        p.inference_runs.push(InferenceRun { id: "r".into(), at: "now".into(), by: "you".into(), model: crate::ocr::ModelRef { adapter: "x".into(), name: "x".into(), provider: "x".into(), repo: "x".into(), version: "1".into(), revision: "x".into(), artifacts: Vec::new(), runtime: "x".into() }, config: Default::default(), scope: RunScope::Page, image_sha256: "x".into(), predictions: Vec::new() });
+    });
+    let todo: Vec<usize> = (0..h.app.pages().len()).filter(|&i| h.app.pages()[i].annotations.iter().all(|a| a.level == Level::Page)).collect();
+    assert!(todo.contains(&h.app.page), "the emptied page is to do");
+    h.app.settings.pipeline = pipeline::Steps { panels: None, balloons: None, regions: None, sfx: None, read: false, second: false, order: true, check: false, fit: false };
+    let ctx = h.ctx.clone();
+    h.app.pre_annotate_todo(&ctx);
+    let msg = h.app.message.as_ref().map(|m| m.0.clone()).unwrap_or_default();
+    assert!(!msg.contains("has labels already"), "{msg}");
 }

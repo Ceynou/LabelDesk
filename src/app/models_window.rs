@@ -368,6 +368,15 @@ impl App {
                 Some(v) => ui.label(good(format!("In the local cache: {v}"))),
                 None => ui.label(bad("Not in the local Hugging Face cache")),
             };
+            match &self.model {
+                ModelStatus::Ready(m) => {
+                    ui.label(muted(format!("This project reads with {} (revision {}); Project settings → AI → Second reader version switches it.", m.version, &m.revision[..8.min(m.revision.len())])));
+                }
+                ModelStatus::Missing(e) => {
+                    ui.label(bad(format!("Last try failed: {e}")));
+                }
+                ModelStatus::Unknown => {}
+            }
             self.tuning_ui(ui, None);
         });
         let task_running = self.models_ui.task.as_ref().is_some_and(|t| t.state.lock().unwrap().running);
@@ -583,7 +592,8 @@ impl App {
                     o.anime_threshold = (!own).then_some(if thr <= 0.0 { 0.3 } else { thr as f32 });
                     pct(ui, &mut o.tune.anime_iou, 0.1, 0.95, "overlap (IoU) to merge", "Boxes overlapping more than this are taken as one (non-maximum suppression). Lower merges more.");
                 }
-                Some(ZooId::HayaiSeg) => {
+                Some(ZooId::HayaiSeg | ZooId::HayaiSegL) => {
+                    ui.label(RichText::new("Shared by both Hayai models.").color(MUTED).size(11.0));
                     let mut g = o.hayai_threshold as f64;
                     pct(ui, &mut g, 0.05, 0.95, "score threshold", "Instances scored below this are dropped (unless the class has its own threshold below).");
                     o.hayai_threshold = g as f32;
@@ -615,6 +625,11 @@ impl App {
                     pct(ui, &mut t.charspot_min_score, 0.0, 0.9, "least character score", "Characters the model scored below this are dropped. 0 keeps everything it read (unsure ones are marked for the audit anyway).");
                     pct(ui, &mut t.charspot_line_gap, 0.2, 1.5, "sideways jump for a new line", "A new line starts where the next character moves sideways by more than this share of a character. Lower splits more.");
                 }
+                Some(ZooId::BiRefNet) => {
+                    let mut x = t.birefnet_threshold as f64;
+                    pct(ui, &mut x, 0.1, 0.9, "text pixel threshold", "A pixel is a letter above this probability. Higher gives thinner masks.");
+                    t.birefnet_threshold = x as f32;
+                }
                 Some(ZooId::KoharuTextMask) => {
                     let mut x = t.textmask_threshold as f64;
                     pct(ui, &mut x, 0.1, 0.9, "text pixel threshold", "A pixel is text above this probability.");
@@ -639,7 +654,7 @@ impl App {
                 if id == Some(ZooId::AnimeText) {
                     o.anime_threshold = None;
                 }
-                if id == Some(ZooId::HayaiSeg) {
+                if id.is_some_and(|z| z.is_hayai()) {
                     o.hayai_threshold = zoo::Options::default().hayai_threshold;
                 }
             }

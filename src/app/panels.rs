@@ -53,9 +53,8 @@ impl App {
         }
         self.flash(msg, ctx);
         if auto {
-            for i in before..before + ids.len() {
-                self.ai_job(i, ai::JobKind::Page);
-            }
+            let pages: Vec<usize> = (before..before + ids.len()).collect();
+            self.pre_annotate(&pages, ctx);
         }
         if before == 0 {
             self.page = 0;
@@ -286,17 +285,6 @@ impl App {
             });
             ui.menu_button("AI", |ui| {
                 ui.set_min_width(300.0);
-                match &self.model {
-                    ModelStatus::Ready(m) => ui.label(RichText::new(format!("{} {} · rev {}", m.name, m.version, &m.revision[..8.min(m.revision.len())])).color(GOOD)),
-                    ModelStatus::Missing(e) => ui.label(RichText::new(e).color(BAD)),
-                    ModelStatus::Unknown => ui.label(RichText::new("Model loads from the local cache on first use").color(MUTED)),
-                };
-                if let (Some(pinned), Some(newest)) = (self.cfg().model.pinned.clone(), crate::ocr::find_candidates().into_iter().next()) {
-                    if newest.version_str() != pinned.version {
-                        ui.label(RichText::new(format!("{} is available (this project uses {}). Switch in Project settings → Model; existing labels stay as they are.", newest.version_str(), pinned.version)).color(WARN).size(11.5));
-                    }
-                }
-                ui.separator();
                 self.pipeline_menu(ui, &ctx);
                 ui.separator();
                 if ui.add_enabled(has, egui::Button::new("Second reading of this page's lines")).on_hover_text("The reader that did not write a line's text reads it again; where they differ its reading becomes an alternative (shown in Review Mode and on the transcription sheet)").clicked() {
@@ -350,19 +338,19 @@ impl App {
                     ui.close();
                 }
                 let nsel = self.selection.len();
-                let classes = self.settings.pipeline.hayai_classes();
-                let what = if classes.is_empty() { "nothing (the pipeline uses it for nothing)".to_string() } else { classes.join(", ") };
-                if item(ui, &format!("Find {what} (Hayai)"), crate::zoo::ZooId::HayaiSeg, has && !classes.is_empty()).on_hover_text("The classes the pipeline uses Hayai for (AI → Pipeline…); what has no label yet is proposed").clicked() {
-                    let pid = self.cur_id().into_iter().collect();
-                    self.find_with_hayai(pid, &classes, &ctx);
-                    ui.close();
+                for (z, classes) in self.settings.pipeline.hayai_groups() {
+                    if item(ui, &format!("Find {} ({})", classes.join(", "), z.name()), z, has).on_hover_text("What the pipeline uses this model for (AI → Pipeline…); what has no label yet is proposed").clicked() {
+                        let pid = self.cur_id().into_iter().collect();
+                        self.find_with_hayai(z, pid, &classes, &ctx);
+                        ui.close();
+                    }
                 }
-                if item(ui, &format!("Text masks of the {nsel} selected label(s) (Hayai)"), crate::zoo::ZooId::HayaiSeg, has && nsel > 0).clicked() {
+                if item(ui, &format!("Text masks of the {nsel} selected label(s) (BiRefNet)"), crate::zoo::ZooId::BiRefNet, has && nsel > 0).clicked() {
                     let ids = self.selection.clone();
                     self.masks_from_model(Some(ids), &ctx);
                     ui.close();
                 }
-                if item(ui, "Text masks of every text label on every page (Hayai)", crate::zoo::ZooId::HayaiSeg, has).on_hover_text("Best once everything else is annotated. Each page is one undo step; the Mask tab shows the progress and can stop it").clicked() {
+                if item(ui, "Text masks of every text label on every page (BiRefNet)", crate::zoo::ZooId::BiRefNet, has).on_hover_text("Best once everything else is annotated. Each page is one undo step; the Mask tab shows the progress and can stop it").clicked() {
                     self.masks_from_model_all(&ctx);
                     ui.close();
                 }
@@ -602,7 +590,7 @@ impl App {
             if ui.button("Import…").on_hover_text("Import pictures (copied into the project)").clicked() {
                 self.import_pictures(&ctx, false);
             }
-            if ui.button("AI on all pages").on_hover_text("Pre-annotate every page no model has looked at yet, with the local models (AI menu: steps)").clicked() {
+            if ui.button("AI on all pages").on_hover_text("Pre-annotate every page that has no label yet (AI → Pipeline… chooses the steps)").clicked() {
                 self.pre_annotate_todo(&ctx);
             }
         });

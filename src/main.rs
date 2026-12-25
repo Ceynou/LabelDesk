@@ -105,9 +105,11 @@ fn main() -> eframe::Result<()> {
                     Some("animetext") => zoo::ZooId::AnimeText,
                     Some("textmask") => zoo::ZooId::KoharuTextMask,
                     Some("hayai") => zoo::ZooId::HayaiSeg,
+                    Some("hayai-l") => zoo::ZooId::HayaiSegL,
+                    Some("birefnet") => zoo::ZooId::BiRefNet,
                     Some("textcheck") => zoo::ZooId::ModernBertChar,
                     _ => {
-                        eprintln!("--convert animetext|textmask|hayai|textcheck [onnx|ncnn]");
+                        eprintln!("--convert animetext|textmask|hayai|hayai-l|birefnet|textcheck [onnx|ncnn]");
                         std::process::exit(2);
                     }
                 };
@@ -141,7 +143,7 @@ fn main() -> eframe::Result<()> {
             "-h" | "--help" => {
                 println!(
                     "LabelDesk: comic OCR annotation.\n\nUsage: labeldesk [project-folder] [--screenshot out.png]\n       \
-                     labeldesk --try-model <animetext|charspot|textmask|hayai> <picture> [onnx|ncnn-gpu|ncnn-cpu]\n       \
+                     labeldesk --try-model <animetext|charspot|textmask|hayai|hayai-l|birefnet> <picture> [onnx|ncnn-gpu|ncnn-cpu]\n       \
                      labeldesk --check-text <line> [line…]   (the text check on the lines of one text)\n\n\
                      A project folder holds project.json and one annotations/<page>.json per picture (see FORMAT.md inside)."
                 );
@@ -208,6 +210,8 @@ fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32
         "charspot" => zoo::ZooId::Charspot,
         "textmask" => zoo::ZooId::KoharuTextMask,
         "hayai" => zoo::ZooId::HayaiSeg,
+        "hayai-l" => zoo::ZooId::HayaiSegL,
+        "birefnet" => zoo::ZooId::BiRefNet,
         _ => {
             eprintln!("unknown model {model} (the text check: --check-text)");
             return 2;
@@ -252,8 +256,16 @@ fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32
             let _ = mk.save(&out);
             Ok((m.model.runtime.clone(), vec![format!("{n} text pixels; mask saved to {}", out.display())]))
         }
-        zoo::ZooId::HayaiSeg => {
-            let mut m = zoo::HayaiSeg::load(&o)?;
+        zoo::ZooId::BiRefNet => {
+            let mut m = zoo::BiRefNet::load(&o)?;
+            let mk = m.mask(&img)?;
+            let n = mk.pixels().filter(|p| p[0] > 0).count();
+            let out = image.with_extension("birefnet.png");
+            let _ = mk.save(&out);
+            Ok((m.model.runtime.clone(), vec![format!("{n} text pixels; mask saved to {}", out.display())]))
+        }
+        zoo::ZooId::HayaiSeg | zoo::ZooId::HayaiSegL => {
+            let mut m = zoo::HayaiSeg::load_as(id, &o)?;
             let found = m.detect(&img)?;
             // the masks of everything found, coloured by class, beside the picture
             let mut over = img.clone();

@@ -55,16 +55,18 @@ ONNX Runtime, or on any graphics card with a Vulkan driver through ncnn.
   or Alt removes, [ ] change the brush size, 1–3 pick the kind of mask (text pixels, what covers
   the text, text area). A floating bar shows the label, the tools and **Masks are right, next**
   (Enter); N / Shift+N walk through the labels. The Mask tab lists the page's text labels by mask
-  state (to check, no mask, done) and makes masks in bulk: text pixels from Hayai segmentation
-  (this page, the selection or every page) or from the picture. The last review pass, Masks,
+  state (to check, no mask, done) and makes masks in bulk (this page, the selection or every
+  page) with **BiRefNet** (muscgab/manga-text-mask-birefnet, glyph): it looks at a picture of the
+  page that keeps only the text boxes (everything else white), one text label's crop at a time,
+  and each label keeps the letters inside its own shape. Or from the picture, without a model. The last review pass, Masks,
   goes through every text label with the same tools.
 - **Focus**: H hides the selection (Shift+H shows it again); View → Highlight problems outlines
   labels with validation problems; F8 jumps to the next one.
 - **Pre-annotation** (AI pre-annotate button, Ctrl+R, or AI → Pre-annotate every page not done
   yet) runs a pipeline you choose, page by page, in the background. **AI → Pipeline…** (or ⚙
   next to the button) sets which model finds each kind of label — panels, balloons, text
-  regions and sound effects separately (Hayai for all four by default; AnimeText can find the
-  text regions instead; any of them can be switched off, e.g. Hayai for panels only) — and
+  regions and sound effects separately (Hayai M for all four by default; Hayai L can do any of
+  them instead, AnimeText the text regions; any can be switched off, e.g. Hayai for panels only) — and
   which steps follow: charspot reading each text region's crop (lines inferred from the
   character boxes and their reading order, their text and one box per character with a
   score), fitting the boxes to the ink, a second reading by PP-OCR, the reading order, and the
@@ -163,7 +165,11 @@ hf download muscgab/manga-ocr-charspot-base model.onnx config.json vocab.json
                                                # (add model_fast.onnx for the faster file)
 hf download mayocream/koharu-text-sam-ts-l     # text masks
 hf download JustANormalTinkerer/hayai-yolo26m-segmentation-better
-                                               # panels, balloons, text regions, sound effects; text masks
+                                               # panels, balloons, text regions, sound effects (Hayai M)
+hf download JustANormalTinkerer/hayai-yolo26l-segmentation
+                                               # the same, larger (Hayai L, optional)
+hf download muscgab/manga-text-mask-birefnet manga-text-mask-birefnet-glyph.safetensors config.json modeling.py
+                                               # text masks (BiRefNet; DINOv3 licence)
 hf download muscgab/modernbert-large-japanese-manga-char model.safetensors config.json vocab.txt rtd_head.safetensors
                                                # optional text check (850 MB, Apache-2.0)
 ```
@@ -191,16 +197,31 @@ are tested in a separate process first and refused instead of stopping the app).
 | AnimeText YOLO (n/s/m/l/x) | its ONNX files | convert to ncnn |
 | manga-ocr-charspot-base | `model.onnx` (177 MB), or `model_fast.onnx` (about 1.5× faster on processors without VNNI, slightly less accurate on hard text; choose in the Models window) | not possible (decoding inside the graph); well under a second per region on a processor |
 | Koharu text masks | **Convert to ONNX** first | then convert to ncnn |
-| Hayai segmentation (YOLO26m) | its ONNX file (95 MB), about 3 s per page on a processor | convert to ncnn |
+| Hayai segmentation (YOLO26m) | its ONNX file (95 MB), about 2–3 s per page on a processor | convert to ncnn |
+| Hayai segmentation (YOLO26l) | its ONNX file, about 3 s per page on a processor | convert to ncnn |
+| Text masks (BiRefNet, glyph) | **Convert to ONNX** first (under a minute, 380 MB); about a second per text label on a processor | — |
 | Text check (ModernBERT manga characters) | **Convert to ONNX** first (about 1.5 minutes, 1.8 GB); then 0.2–1.5 s per balloon on a processor | not needed (it reads text, not pictures) |
 
 Hayai segmentation looks at the whole page (letterboxed to 1024×1024) and returns every panel,
-balloon, text block and sound effect with its own pixel mask. In the pipeline it proposes the
-kinds of label it is chosen for, without masks. At the end, it gives text labels their text
-pixels (role `ink`): the text and sound-effect pixels inside each label's own shape. All of it
-is a proposal, one undo step per page; masks a person drew, checked or declined are never
-replaced. Its licence: the model card says "other", and it was exported with Ultralytics
-(AGPL-3.0), so check both before using it commercially.
+balloon, text block and sound effect. In the pipeline it proposes the kinds of label it is
+chosen for. Two sizes: **M** (yolo26m-segmentation-better, trained on 24k real and synthetic
+pages) and **L** (yolo26l-segmentation, 28M parameters, trained on Manga109-s). Their model
+cards measure them on different test pages, so their numbers can't be compared directly: L's
+boxes score 0.846 mAP50-95 on its own test, M's 0.832 on its own. On the drawn sample page M
+found all three panels and L missed one, but it also took a sign for a balloon where L didn't;
+try both on a few of your pages (the Pipeline window lets you pick per kind of label). Licences:
+AGPL-3.0 (L) and "other", exported with Ultralytics (AGPL-3.0) (M): check them before using
+either commercially.
+
+**BiRefNet text masks** come last: the instance masks of text labels. The page is first turned
+into a picture that keeps only the text boxes (every region, line, word and character) and is
+white elsewhere; each text label's crop of it goes to the model at its own resolution, cut into
+overlapping 384×384 pieces; the label keeps the letters inside its own shape (role `ink`). All
+of it is a proposal, one undo step per page; masks a person drew, checked or declined are never
+replaced. Its converter (`convert/export_birefnet.py`) builds the network with the model's own
+`modeling.py` and needs only PyTorch; one step the ONNX exporter can't write (cutting the
+picture into patches) is replaced by an equal convolution, checked against the original before
+exporting. Its licence is the DINOv3 licence (in the repository).
 
 **Advanced settings** (under each model in AI → Models…): AnimeText's score threshold and
 overlap (IoU) for merging boxes; Hayai's score threshold, one per class if you like (panels,
@@ -230,11 +251,12 @@ Data folder: `~/.local/share/labeldesk` (Linux), `%LOCALAPPDATA%\LabelDesk` (Win
 
 From the command line: `labeldesk --install onnxruntime|ncnn|pnnx`,
 `labeldesk --download <repo> [file…]`,
-`labeldesk --convert animetext|textmask|hayai|textcheck [onnx|ncnn]`,
-`labeldesk --try-model animetext|charspot|textmask|hayai picture.png [onnx|ncnn-gpu|ncnn-cpu]`,
+`labeldesk --convert animetext|textmask|hayai|hayai-l|birefnet|textcheck [onnx|ncnn]`,
+`labeldesk --try-model animetext|charspot|textmask|hayai|hayai-l|birefnet picture.png [onnx|ncnn-gpu|ncnn-cpu]`,
 `labeldesk --check-text <line> [line…]` (the text check on the lines of one text).
 
-The PP-OCR version a project uses is pinned in its settings; newer cached versions are offered
+The PP-OCR version a project uses is pinned in its settings (Project settings → AI → Second
+reader version: the only model a project pins, so its second readings stay comparable); newer cached versions are offered
 but not switched to on their own. When the pinned copy has left the cache (for example after
 the repository was re-uploaded), the cached copy of the same version is used instead (else the
 newest), the project's pin follows, and a message says so; each run records which one read.

@@ -28,11 +28,17 @@ pub enum ZooId {
     Charspot,
     KoharuTextMask,
     HayaiSeg,
+    HayaiSegL,
+    BiRefNet,
     ModernBertChar,
 }
 
 impl ZooId {
-    pub const ALL: [ZooId; 5] = [ZooId::AnimeText, ZooId::Charspot, ZooId::KoharuTextMask, ZooId::HayaiSeg, ZooId::ModernBertChar];
+    pub const ALL: [ZooId; 7] = [ZooId::AnimeText, ZooId::Charspot, ZooId::HayaiSegL, ZooId::HayaiSeg, ZooId::BiRefNet, ZooId::KoharuTextMask, ZooId::ModernBertChar];
+    /// One of the two Hayai segmentation models.
+    pub fn is_hayai(self) -> bool {
+        matches!(self, ZooId::HayaiSeg | ZooId::HayaiSegL)
+    }
     /// Folder of the model's files inside its repository snapshot.
     pub fn subdir(self) -> &'static str {
         ""
@@ -43,6 +49,8 @@ impl ZooId {
             ZooId::Charspot => "manga_ocr_charspot_base",
             ZooId::KoharuTextMask => "koharu_text_sam_ts_l",
             ZooId::HayaiSeg => "hayai_yolo26m_seg_better",
+            ZooId::HayaiSegL => "hayai_yolo26l_seg",
+            ZooId::BiRefNet => "manga_text_mask_birefnet",
             ZooId::ModernBertChar => "modernbert_large_japanese_manga_char",
         }
     }
@@ -52,6 +60,8 @@ impl ZooId {
             ZooId::Charspot => "muscgab/manga-ocr-charspot-base",
             ZooId::KoharuTextMask => "mayocream/koharu-text-sam-ts-l",
             ZooId::HayaiSeg => "JustANormalTinkerer/hayai-yolo26m-segmentation-better",
+            ZooId::HayaiSegL => "JustANormalTinkerer/hayai-yolo26l-segmentation",
+            ZooId::BiRefNet => "muscgab/manga-text-mask-birefnet",
             ZooId::ModernBertChar => "muscgab/modernbert-large-japanese-manga-char",
         }
     }
@@ -61,6 +71,8 @@ impl ZooId {
             ZooId::Charspot => "Manga OCR charspot (base)",
             ZooId::KoharuTextMask => "Koharu text masks (SAM-TS-L)",
             ZooId::HayaiSeg => "Hayai segmentation (YOLO26m)",
+            ZooId::HayaiSegL => "Hayai segmentation (YOLO26l)",
+            ZooId::BiRefNet => "Text masks (BiRefNet, glyph)",
             ZooId::ModernBertChar => "Text check (ModernBERT, Japanese manga characters)",
         }
     }
@@ -69,7 +81,9 @@ impl ZooId {
             ZooId::AnimeText => "Finds text blocks on a page.",
             ZooId::Charspot => "Reads each text region: its lines, every character with its own box and score, in reading order. Japanese. The main reader.",
             ZooId::KoharuTextMask => "Marks which pixels of a page are text (masks for occlusion, ink and cleaning).",
-            ZooId::HayaiSeg => "Finds text, sound effects, balloons and panels on a page, each with its own pixel mask: instance masks for the Mask tool, and labels for what has none.",
+            ZooId::HayaiSeg => "Finds panels, balloons, text regions and sound effects on a page. Medium size, trained on real and synthetic pages (24k).",
+            ZooId::HayaiSegL => "Finds panels, balloons, text regions and sound effects on a page. Large size (28M parameters), trained on Manga109-s; better boxes on its own benchmark, a bit slower.",
+            ZooId::BiRefNet => "Marks the text pixels of each text label, looking at a picture of the text boxes alone (everything else white): the instance masks, done last.",
             ZooId::ModernBertChar => "Optional: checks transcriptions without looking at the picture. A language model trained on manga dialogue points out characters that look wrong in their sentence and suggests what it would put there. Japanese.",
         }
     }
@@ -79,6 +93,8 @@ impl ZooId {
             ZooId::Charspot => "Apache-2.0",
             ZooId::KoharuTextMask => "Apache-2.0",
             ZooId::HayaiSeg => "other (model card); exported with Ultralytics, AGPL-3.0",
+            ZooId::HayaiSegL => "AGPL-3.0 (model card)",
+            ZooId::BiRefNet => "DINOv3 licence (see its LICENSE.md)",
             ZooId::ModernBertChar => "Apache-2.0",
         }
     }
@@ -88,23 +104,25 @@ impl ZooId {
             ZooId::AnimeText => &[C::RegionDetection],
             ZooId::Charspot => &[C::CharDetection, C::Recognition, C::LineDetection],
             ZooId::KoharuTextMask => &[C::TextMask],
-            ZooId::HayaiSeg => &[C::TextMask, C::RegionDetection, C::ContainerDetection, C::PanelDetection],
+            ZooId::HayaiSeg | ZooId::HayaiSegL => &[C::RegionDetection, C::ContainerDetection, C::PanelDetection],
+            ZooId::BiRefNet => &[C::TextMask],
             ZooId::ModernBertChar => &[C::TextCheck],
         }
     }
     /// Comes as PyTorch weights only: needs the converter before it can run.
     pub fn needs_export(self) -> bool {
-        matches!(self, ZooId::KoharuTextMask | ZooId::ModernBertChar)
+        matches!(self, ZooId::KoharuTextMask | ZooId::ModernBertChar | ZooId::BiRefNet)
     }
     /// ncnn can run it after conversion (charspot keeps box decoding and reading order inside
     /// its ONNX graph, which ncnn can't express).
     pub fn ncnn_possible(self) -> bool {
-        !matches!(self, ZooId::Charspot | ZooId::ModernBertChar)
+        !matches!(self, ZooId::Charspot | ZooId::ModernBertChar | ZooId::BiRefNet)
     }
     /// Why ncnn can't run it.
     pub fn ncnn_note(self) -> &'static str {
         match self {
             ZooId::ModernBertChar => "ncnn: not needed (it reads text, not pictures); it runs on the processor, under a second per balloon",
+            ZooId::BiRefNet => "ncnn: not offered; it runs on the processor, about a second per text label",
             _ => "ncnn: not possible for this model (decoding is inside its graph); it is fast on the processor",
         }
     }
@@ -112,7 +130,7 @@ impl ZooId {
     pub fn ncnn_input(self, _o: &Options) -> u32 {
         match self {
             ZooId::AnimeText => 640,
-            ZooId::HayaiSeg => HAYAI_SIDE,
+            ZooId::HayaiSeg | ZooId::HayaiSegL => HAYAI_SIDE,
             _ => 1024,
         }
     }
@@ -123,6 +141,8 @@ impl ZooId {
             ZooId::Charspot => 700,
             ZooId::KoharuTextMask => 3600,
             ZooId::HayaiSeg => 1200,
+            ZooId::HayaiSegL => 2000,
+            ZooId::BiRefNet => 1600,
             ZooId::ModernBertChar => 2200,
         }
     }
@@ -203,6 +223,8 @@ pub struct Tuning {
     pub ppocr_beam: usize,
     /// Koharu text masks: probability above which a pixel is text.
     pub textmask_threshold: f32,
+    /// BiRefNet text masks: probability above which a pixel is text.
+    pub birefnet_threshold: f32,
     /// Text check: a character is doubtful below this likelihood (hidden) ...
     pub check_doubt: f64,
     /// ... when a letter is at least this many times as likely.
@@ -227,6 +249,7 @@ impl Default for Tuning {
             ppocr_lm_weight: 0.35,
             ppocr_beam: 10,
             textmask_threshold: 0.5,
+            birefnet_threshold: 0.5,
             check_doubt: crate::textcheck::DOUBT_BELOW,
             check_ratio: crate::textcheck::SUGGEST_RATIO,
             check_rtd: crate::textcheck::RTD_LOOK,
@@ -241,7 +264,7 @@ impl Tuning {
         let d = Tuning::default();
         match id {
             Some(ZooId::AnimeText) => self.anime_iou = d.anime_iou,
-            Some(ZooId::HayaiSeg) => {
+            Some(ZooId::HayaiSeg | ZooId::HayaiSegL) => {
                 self.hayai_iou = d.hayai_iou;
                 self.hayai_class = d.hayai_class;
                 self.hayai_mask = d.hayai_mask;
@@ -252,6 +275,7 @@ impl Tuning {
                 self.charspot_line_gap = d.charspot_line_gap;
             }
             Some(ZooId::KoharuTextMask) => self.textmask_threshold = d.textmask_threshold,
+            Some(ZooId::BiRefNet) => self.birefnet_threshold = d.birefnet_threshold,
             Some(ZooId::ModernBertChar) => {
                 self.check_doubt = d.check_doubt;
                 self.check_ratio = d.check_ratio;
@@ -323,7 +347,8 @@ impl Options {
             ZooId::AnimeText => format!("yolo12{}_animetext", self.anime_variant),
             ZooId::KoharuTextMask => "r1024".into(),
             ZooId::Charspot => self.charspot_variant.clone(),
-            ZooId::HayaiSeg => format!("r{HAYAI_SIDE}"),
+            ZooId::HayaiSeg | ZooId::HayaiSegL => format!("r{HAYAI_SIDE}"),
+            ZooId::BiRefNet => "glyph".into(),
             ZooId::ModernBertChar => "fp32".into(),
         }
     }
@@ -371,7 +396,8 @@ pub fn needed(id: ZooId, o: &Options) -> Vec<(&'static str, String)> {
         ZooId::AnimeText => vec![("weights", format!("{}/model.onnx", o.variant(id))), ("threshold", format!("{}/threshold.json", o.variant(id)))],
         ZooId::Charspot => vec![("weights", charspot_file(&o.charspot_variant).into()), ("vocabulary", "vocab.json".into()), ("config", "config.json".into())],
         ZooId::KoharuTextMask => vec![("weights", "model.safetensors".into()), ("config", "config.json".into())],
-        ZooId::HayaiSeg => vec![("weights", "model.onnx".into())],
+        ZooId::HayaiSeg | ZooId::HayaiSegL => vec![("weights", "model.onnx".into())],
+        ZooId::BiRefNet => vec![("weights", "manga-text-mask-birefnet-glyph.safetensors".into()), ("config", "config.json".into()), ("code", "modeling.py".into())],
         ZooId::ModernBertChar => vec![("weights", "model.safetensors".into()), ("config", "config.json".into()), ("vocabulary", "vocab.txt".into()), ("rtd_head", "rtd_head.safetensors".into())],
     }
 }
@@ -886,7 +912,7 @@ impl Instance {
     }
 }
 
-/// Hayai YOLO26m segmentation: boxes, classes and a mask per instance.
+/// Hayai YOLO26 segmentation (medium or large): boxes, classes and a mask per instance.
 pub struct HayaiSeg {
     engine: Box<dyn Engine>,
     pub model: ModelRef,
@@ -901,8 +927,13 @@ pub struct HayaiSeg {
 
 impl HayaiSeg {
     pub fn load(o: &Options) -> Result<Self, String> {
-        let l = locate(ZooId::HayaiSeg, o)?;
-        let backend = o.backend(ZooId::HayaiSeg);
+        Self::load_as(ZooId::HayaiSeg, o)
+    }
+
+    /// `id`: which Hayai (YOLO26m or YOLO26l).
+    pub fn load_as(id: ZooId, o: &Options) -> Result<Self, String> {
+        let l = locate(id, o)?;
+        let backend = o.backend(id);
         let engine = crate::engine::load(&l.files, backend, &o.runtime())?;
         let model = model_ref(&l, backend, &engine.label())?;
         let thresholds = HAYAI_CLASSES.map(|c| o.tune.hayai_class.get(c).copied().unwrap_or(o.hayai_threshold));
@@ -1051,4 +1082,117 @@ pub fn ink_bounds(mask: &image::GrayImage, lo: P, hi: P) -> Option<[u32; 4]> {
         }
     }
     b
+}
+
+// ------------------------------------------------------------------------- BiRefNet text masks
+
+/// muscgab/manga-text-mask-birefnet (glyph): which pixels of a crop are letters. Its ONNX copy
+/// takes a fixed 384×384 picture (raw RGB 0-255) and returns mask logits (channel 0).
+pub struct BiRefNet {
+    engine: Box<dyn Engine>,
+    pub model: ModelRef,
+    cut: f32,
+    p: f32,
+}
+
+pub const BIREFNET_SIDE: u32 = 384;
+
+impl BiRefNet {
+    pub fn load(o: &Options) -> Result<Self, String> {
+        let id = ZooId::BiRefNet;
+        let l = locate(id, o)?;
+        if l.files.onnx.is_none() {
+            return Err(format!("{} needs converting to ONNX first: AI → Models…, Convert to ONNX.", id.name()));
+        }
+        let engine = crate::engine::load(&l.files, Backend::Onnx, &o.runtime())?;
+        let model = model_ref(&l, Backend::Onnx, &engine.label())?;
+        Ok(BiRefNet { engine, model, cut: logit(o.tune.birefnet_threshold), p: o.tune.birefnet_threshold })
+    }
+
+    pub fn config(&self) -> BTreeMap<String, serde_json::Value> {
+        let mut m = BTreeMap::new();
+        m.insert("input".into(), format!("each text label's crop of a picture holding only the text boxes (everything else white), at its own resolution (scaled down when its short side exceeds {BIREFNET_SIDE}), cut into overlapping {BIREFNET_SIDE}x{BIREFNET_SIDE} pieces padded with the crop's corner colour, raw RGB 0-255").into());
+        m.insert("variant".into(), "glyph".into());
+        m.insert("threshold".into(), (self.p as f64).into());
+        m
+    }
+
+    /// The letters of a crop: 255 where text, same size as the crop.
+    pub fn mask(&mut self, crop: &image::RgbaImage) -> Result<image::GrayImage, String> {
+        let (w, h) = crop.dimensions();
+        if w == 0 || h == 0 {
+            return Err("empty crop".into());
+        }
+        let side = BIREFNET_SIDE;
+        let s = (side as f64 / w.min(h) as f64).min(1.0);
+        let (sw, sh) = (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1));
+        let flat = image::RgbaImage::from_fn(w, h, |x, y| {
+            let c = rgb(crop.get_pixel(x, y));
+            image::Rgba([c[0] as u8, c[1] as u8, c[2] as u8, 255])
+        });
+        let scaled = if s < 1.0 { image::imageops::resize(&flat, sw, sh, image::imageops::FilterType::Triangle) } else { flat };
+        // the padding colour: the median of the four corners (as the model's own code does)
+        let corners = [scaled.get_pixel(0, 0), scaled.get_pixel(sw - 1, 0), scaled.get_pixel(0, sh - 1), scaled.get_pixel(sw - 1, sh - 1)];
+        let fill: [u8; 3] = [0, 1, 2].map(|k| {
+            let mut v: Vec<u8> = corners.iter().map(|p| p[k]).collect();
+            v.sort_unstable();
+            ((v[1] as u16 + v[2] as u16) / 2) as u8
+        });
+        let starts = |n: u32| -> Vec<u32> {
+            if n <= side {
+                return vec![0];
+            }
+            let mut v: Vec<u32> = (0..).map(|k| k * (side - 64)).take_while(|x| x + side < n).collect();
+            v.push(n - side);
+            v
+        };
+        let mut logits = vec![f32::MIN; (sw * sh) as usize];
+        for &ty in &starts(sh) {
+            for &tx in &starts(sw) {
+                let mut canvas = image::RgbaImage::from_pixel(side, side, image::Rgba([fill[0], fill[1], fill[2], 255]));
+                let (tw, th) = ((sw - tx).min(side), (sh - ty).min(side));
+                let piece = image::imageops::crop_imm(&scaled, tx, ty, tw, th).to_image();
+                image::imageops::overlay(&mut canvas, &piece, 0, 0);
+                let out = self.engine.run(3, side as usize, side as usize, planar(&canvas, |_, v| v))?;
+                let t = out.first().ok_or("BiRefNet returned nothing")?;
+                let plane = (side * side) as usize;
+                if t.data.len() < plane {
+                    return Err(format!("unexpected BiRefNet output {:?}", t.shape));
+                }
+                for y in 0..th {
+                    for x in 0..tw {
+                        let v = t.data[(y * side + x) as usize];
+                        let k = ((ty + y) * sw + tx + x) as usize;
+                        if v > logits[k] {
+                            logits[k] = v;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(image::GrayImage::from_fn(w, h, |x, y| {
+            let (u, v) = (((x as f64 + 0.5) * s) as u32, ((y as f64 + 0.5) * s) as u32);
+            let l = logits[(v.min(sh - 1) * sw + u.min(sw - 1)) as usize];
+            image::Luma([if l > self.cut { 255 } else { 0 }])
+        }))
+    }
+}
+
+/// A picture of the text boxes alone: the page's pixels inside any of `boxes`, white elsewhere.
+pub fn text_only(page: &image::RgbaImage, boxes: &[crate::schema::Geometry]) -> image::RgbaImage {
+    let (w, h) = page.dimensions();
+    let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+    for g in boxes {
+        let (lo, hi) = g.bounds();
+        let (x0, y0) = (lo[0].floor().clamp(0.0, w as f64) as u32, lo[1].floor().clamp(0.0, h as f64) as u32);
+        let (x1, y1) = (hi[0].ceil().clamp(0.0, w as f64) as u32, hi[1].ceil().clamp(0.0, h as f64) as u32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if g.contains([x as f64 + 0.5, y as f64 + 0.5], 0.5) {
+                    out.put_pixel(x, y, *page.get_pixel(x, y));
+                }
+            }
+        }
+    }
+    out
 }

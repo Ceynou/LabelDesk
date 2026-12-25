@@ -1,7 +1,7 @@
 //! Instance masks: the Mask tool on the page, its floating toolbar, the Mask tab and the overlay.
 //!
 //! Every tool works on an in-memory buffer covering the label; finishing a stroke, a fill, a lasso
-//! or a box saves it as one undo step. The model (Hayai) proposes masks in `model_masks.rs`.
+//! or a box saves it as one undo step. The model (BiRefNet, on the text boxes alone) proposes masks in `model_masks.rs`.
 
 use super::*;
 use crate::assist::Pass;
@@ -822,7 +822,7 @@ impl App {
         let mut op: Option<&str> = None;
         ui.label(RichText::new("Fill it from").color(MUTED).size(11.0));
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(self.model_masks.busy == 0, egui::Button::new("The model")).on_hover_text("Hayai segmentation finds this label's pixels on the whole page (a proposal)").clicked() {
+            if ui.add_enabled(self.model_masks.busy == 0, egui::Button::new("The model")).on_hover_text("BiRefNet marks the letters of this label, looking at the text boxes alone (a proposal)").clicked() {
                 op = Some("model");
             }
             if ui.button("The picture").on_hover_text("Takes the ink inside the label's shape (dark text on light paper, or light on dark)").clicked() {
@@ -889,10 +889,10 @@ impl App {
     /// Making masks for many labels at once: the model, or the picture.
     fn mask_generate(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let id = crate::zoo::ZooId::HayaiSeg;
+        let id = crate::zoo::ZooId::BiRefNet;
         let ready = self.models_ui.ready(id, &self.settings.models);
         ui.label(RichText::new("Find masks").strong());
-        ui.label(RichText::new(format!("{} marks the text and sound-effect pixels; each text label takes those inside its own shape. Best done once everything else is annotated.", id.name())).color(MUTED).size(11.0));
+        ui.label(RichText::new(format!("{} marks the letters of each text label, looking at a picture of the text boxes alone (everything else white); each label keeps what is inside its own shape. Best done once everything else is annotated.", id.name())).color(MUTED).size(11.0));
         if let Err(e) = &ready {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Not ready: {e}")).color(WARN).size(11.0));
