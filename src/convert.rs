@@ -18,6 +18,7 @@ use crate::runtime::{self, Component};
 use crate::zoo::{self, ZooId};
 
 pub const EXPORT_SCRIPT: &str = include_str!("../convert/export_koharu.py");
+pub const EXPORT_BERT: &str = include_str!("../convert/export_modernbert.py");
 pub const RFDETR_VERSION: &str = "1.7.0";
 pub const HISAM_COMMIT: &str = "69009434d4dba5541f228d8f5acb0754c333d417";
 
@@ -226,6 +227,16 @@ fn ensure_python(id: ZooId, o: &zoo::Options, state: &Mutex<State>, cancel: &std
         runtime::run_with_timeout(c, std::time::Duration::from_secs(120)).map(|o| o.0 == Some(0)).unwrap_or(false)
     };
     const CPU: &str = "https://download.pytorch.org/whl/cpu";
+    if id == ZooId::ModernBertChar {
+        // a text model: PyTorch alone, written out in the exporter itself
+        if !have("torch") {
+            run(state, cancel, pip(&["torch", "--index-url", CPU]), "Installing PyTorch (processor build, about 300 MB)")?;
+        }
+        if !have("safetensors, onnx, numpy") {
+            run(state, cancel, pip(&["safetensors", "onnx", "numpy"]), "Installing what the exporter needs")?;
+        }
+        return Ok(py);
+    }
     if !have("torch") || !have("torchvision") {
         run(state, cancel, pip(&["torch", "torchvision", "--index-url", CPU]), "Installing PyTorch (processor build, about 300 MB)")?;
     }
@@ -305,19 +316,28 @@ fn convert(id: ZooId, target: Target, o: &zoo::Options, state: &Mutex<State>, ca
     std::fs::create_dir_all(&l.converted).map_err(|e| e.to_string())?;
     let mut onnx = l.files.onnx.clone();
     if id.needs_export() && onnx.is_none() {
-        if let (ZooId::KoharuLayout, Some((_, free))) = (id, runtime::memory_mb()) {
-            say(state, format!("This computer has about {free} MB of memory free; converting needs roughly 3 GB."));
+        match (id, runtime::memory_mb()) {
+            (ZooId::KoharuLayout, Some((_, free))) => say(state, format!("This computer has about {free} MB of memory free; converting needs roughly 3 GB.")),
+            (ZooId::ModernBertChar, Some((_, free))) => say(state, format!("This computer has about {free} MB of memory free; converting needs roughly 5 GB.")),
+            _ => {}
         }
         let py = ensure_python(id, o, state, cancel)?;
-        let script = runtime::data_dir().join("converter").join("export_koharu.py");
+        let (name, text) = if id == ZooId::ModernBertChar { ("export_modernbert.py", EXPORT_BERT) } else { ("export_koharu.py", EXPORT_SCRIPT) };
+        let script = runtime::data_dir().join("converter").join(name);
         std::fs::create_dir_all(script.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&script, EXPORT_SCRIPT).map_err(|e| e.to_string())?;
+        std::fs::write(&script, text).map_err(|e| e.to_string())?;
         let out = l.converted.join("model.onnx");
         let part = l.converted.join("model.onnx.part");
         let weights = l.sources.iter().find(|(r, _)| r == "weights").map(|(_, p)| p.clone()).ok_or("weights missing")?;
         let mut c = Command::new(&py);
-        c.arg(&script);
+        // -I: only the script and the environment's packages, nothing from the current folder
+        c.arg("-I").arg(&script);
+        let source = |role: &str| l.sources.iter().find(|(r, _)| r == role).map(|(_, p)| p.clone()).ok_or(format!("{role} missing"));
         let tools = match id {
+            ZooId::ModernBertChar => {
+                c.arg("--weights").arg(&weights).arg("--config").arg(source("config")?).arg("--rtd").arg(source("rtd_head")?);
+                serde_json::json!({"exporter": "export_modernbert.py", "implementation": "plain PyTorch, compared with transformers when installed", "precision": "float32", "outputs": ["target_logp", "top_logp", "top_ids", "rtd"]})
+            }
             ZooId::KoharuLayout => {
                 let config = l.sources.iter().find(|(r, _)| r == "config").map(|(_, p)| p.clone()).ok_or("config missing")?;
                 c.arg("layout").arg("--weights").arg(&weights).arg("--config").arg(&config).arg("--resolution").arg(o.layout_resolution.to_string());
@@ -341,7 +361,7 @@ fn convert(id: ZooId, target: Target, o: &zoo::Options, state: &Mutex<State>, ca
         return Ok("Ready to run on the processor.".into());
     }
     if !id.ncnn_possible() {
-        return Err(format!("{} can't be converted to ncnn: its box decoding and reading order are inside the ONNX graph, which ncnn can't express. It runs on the processor (about 20 ms per crop).", id.name()));
+        return Err(format!("{} can't be converted to ncnn ({}).", id.name(), id.ncnn_note()));
     }
     let onnx = onnx.ok_or("there is no ONNX model to convert")?;
     let pnnx = ensure_component(Component::Pnnx, state)?;

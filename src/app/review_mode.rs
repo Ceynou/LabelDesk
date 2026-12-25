@@ -277,7 +277,7 @@ impl App {
             };
             let cfg = self.cfg();
             let page = &self.pages()[idx];
-            let items = assist::page_steps(page, &cfg, &s.workflow.order(), s.filter.as_ref(), s.workflow.skip_checked);
+            let items = assist::page_steps(page, &cfg, &s.workflow.order(), s.filter.as_ref(), s.workflow.skip_checked, s.workflow.least_sure_first);
             let known = page.annotations.iter().map(|a| a.id.clone()).collect();
             if items.is_empty() {
                 if let Some(r) = &mut self.review {
@@ -449,7 +449,7 @@ impl App {
         let Some(k) = order.iter().position(|p| *p == it.pass) else { return };
         let later: Vec<Pass> = order[k + 1..].to_vec();
         let earlier_items: Vec<Pass> = order[..k].iter().copied().filter(|p| !p.per_page()).collect();
-        let (filter, skip, known, pos) = (r.session.filter.clone(), r.session.workflow.skip_checked, r.session.known.clone(), r.session.pos);
+        let (filter, skip, known, pos, sure) = (r.session.filter.clone(), r.session.workflow.skip_checked, r.session.known.clone(), r.session.pos, r.session.workflow.least_sure_first);
         let cfg = self.cfg();
         let Some(page) = self.cur() else { return };
         let mut extra = Vec::new();
@@ -457,10 +457,10 @@ impl App {
         if it.pass == Pass::MissingBoxes {
             let new: BTreeSet<String> = page.annotations.iter().filter(|a| !known.contains(&a.id)).map(|a| a.id.clone()).filter(|id| filter.as_ref().is_none_or(|f| f.contains(id))).collect();
             if !new.is_empty() {
-                extra = assist::page_steps(page, &cfg, &earlier_items, Some(&new), skip);
+                extra = assist::page_steps(page, &cfg, &earlier_items, Some(&new), skip, sure);
             }
         }
-        let rest = assist::page_steps(page, &cfg, &later, filter.as_ref(), skip);
+        let rest = assist::page_steps(page, &cfg, &later, filter.as_ref(), skip, sure);
         let ids: BTreeSet<String> = page.annotations.iter().map(|a| a.id.clone()).collect();
         if let Some(r) = &mut self.review {
             r.session.items.truncate(pos + 1);
@@ -723,6 +723,11 @@ impl App {
             Pass::Reread | Pass::Regions | Pass::Containers | Pass::Panels => self.review_next(true),
             Pass::ReadingOrder => {
                 self.accept_page_order();
+                self.review_next(true);
+            }
+            Pass::Masks => {
+                let has = self.review_target().and_then(|id| self.ann(&id)).is_some_and(|a| !a.masks.is_empty());
+                self.mask_verdict(if has { CheckState::Confirmed } else { CheckState::NotApplicable });
                 self.review_next(true);
             }
         }

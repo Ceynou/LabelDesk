@@ -108,6 +108,15 @@ pub fn page_files(store: &crate::store::Store, page_id: &str) -> Vec<PathBuf> {
             }
         }
     }
+    // the masks its labels point to (named after the label)
+    if let Some(page) = store.pages.iter().find(|p| p.page_id == page_id) {
+        for m in page.annotations.iter().flat_map(|a| a.masks.iter()) {
+            let p = PathBuf::from(&m.path);
+            if !v.contains(&p) {
+                v.push(p);
+            }
+        }
+    }
     v
 }
 

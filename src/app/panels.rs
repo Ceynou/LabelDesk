@@ -187,8 +187,12 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
-                if ui.add_enabled(n > 0, egui::Button::new(format!("Tighten to the text   {}", self.settings.shortcut("tighten")))).clicked() {
+                if ui.add_enabled(n > 0, egui::Button::new(format!("Fit to the text   {}", self.settings.shortcut("tighten")))).on_hover_text("Grows a box over strokes it cuts off, or shrinks it to its strokes").clicked() {
                     self.tighten_selection(&ctx);
+                    ui.close();
+                }
+                if ui.add_enabled(self.cur().is_some(), egui::Button::new("Fit every line and character box of this page")).on_hover_text("Boxes a person approved are left as they are; one undo step").clicked() {
+                    self.fit_page_boxes(&ctx);
                     ui.close();
                 }
                 if ui.add_enabled(n == 1, egui::Button::new(format!("Propose / accept character boxes   {}", self.settings.shortcut("propose_chars")))).clicked() {
@@ -197,6 +201,10 @@ impl App {
                 }
                 if ui.button(format!("Group the selection (or nearby lines) into a parent   {}", self.settings.shortcut("make_regions"))).clicked() {
                     self.make_regions(&ctx);
+                    ui.close();
+                }
+                if ui.button("Find ruby (furigana) in the text regions of this page").on_hover_text("In each text region whose lines are drawn and that has no furigana yet: ink outside the lines, small and right beside a line, becomes furigana boxes").clicked() {
+                    self.find_ruby(None, &ctx);
                     ui.close();
                 }
                 if ui.button("Convert rectangular quadrilaterals to boxes (page)").clicked() {
@@ -289,13 +297,19 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.add_enabled(has, egui::Button::new(format!("Pre-annotate this page   {}", self.settings.shortcut("ai_page")))).clicked() {
-                    let p = self.page;
-                    self.ai_job(p, ai::JobKind::Page);
+                self.pipeline_menu(ui, &ctx);
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new("Second reading of this page's lines")).on_hover_text("The reader that did not write a line's text reads it again; where they differ its reading becomes an alternative (shown in Review Mode and on the transcription sheet)").clicked() {
+                    self.second_reading_page(&ctx);
                     ui.close();
                 }
-                if ui.add_enabled(has, egui::Button::new("Pre-annotate all pages not yet run")).clicked() {
-                    self.ai_all_pages(&ctx);
+                let tip = "Optional. A language model trained on manga dialogue reads each balloon's lines together and points out characters that look wrong in their sentence, with what it would put there. It never looks at the picture and changes nothing: the transcription sheet and Review Mode show its doubts.";
+                if ui.add_enabled(has, egui::Button::new("Check the text of this page (text check)")).on_hover_text(tip).clicked() {
+                    self.text_check_page(&ctx);
+                    ui.close();
+                }
+                if ui.add_enabled(has && self.pages().len() > 1, egui::Button::new("Check the text of every page")).on_hover_text(tip).clicked() {
+                    self.text_check_all(&ctx);
                     ui.close();
                 }
                 if ui.add_enabled(has, egui::Button::new(format!("Read a region…   {}", self.settings.shortcut("tool_ai_region")))).clicked() {
@@ -307,8 +321,8 @@ impl App {
                     self.reread(&ids);
                     ui.close();
                 }
-                ui.separator();
-                ui.label(RichText::new("More models").color(MUTED).size(11.0));
+                ui.menu_button("Run one model", |ui| {
+                ui.set_min_width(320.0);
                 let o = self.settings.models.clone();
                 let whys: BTreeMap<crate::zoo::ZooId, Option<String>> = crate::zoo::ZooId::ALL.iter().map(|&z| (z, self.models_ui.ready(z, &o).err())).collect();
                 let item = move |ui: &mut egui::Ui, text: &str, id: crate::zoo::ZooId, enabled: bool| {
@@ -340,6 +354,20 @@ impl App {
                     self.ai_zoo_pages(&[p], ai::JobKind::TextMask, &ctx);
                     ui.close();
                 }
+                let nsel = self.selection.len();
+                if item(ui, "Find panels, balloons, text and sound effects with their masks (Hayai)", crate::zoo::ZooId::HayaiSeg, has).on_hover_text("Each label gets its instance mask; what has no label yet is proposed with its mask").clicked() {
+                    self.masks_from_model(None, true, &ctx);
+                    ui.close();
+                }
+                if item(ui, &format!("Instance masks of the {nsel} selected label(s) (Hayai)"), crate::zoo::ZooId::HayaiSeg, has && nsel > 0).clicked() {
+                    let ids = self.selection.clone();
+                    self.masks_from_model(Some(ids), false, &ctx);
+                    ui.close();
+                }
+                if item(ui, "Find panels, balloons, text and sound effects with their masks on every page (Hayai)", crate::zoo::ZooId::HayaiSeg, has && self.pages().len() > 1).on_hover_text("Each page is one undo step; the Mask tab shows the progress and can stop it").clicked() {
+                    self.masks_from_model_all(true, &ctx);
+                    ui.close();
+                }
                 let regions: Vec<String> = self.cur().map(|p| p.annotations.iter().filter(|a| a.level == Level::Region && self.selection.contains(&a.id)).map(|a| a.id.clone()).collect()).unwrap_or_default();
                 let read_label = if regions.is_empty() { "Read text regions into lines and characters (charspot)".to_string() } else { format!("Read the {} selected region(s) into lines and characters (charspot)", regions.len()) };
                 if item(ui, &read_label, crate::zoo::ZooId::Charspot, has).on_hover_text("Each text region without lines gets its lines, their text and one box per character, in reading order").clicked() {
@@ -353,16 +381,10 @@ impl App {
                     self.ai_find_chars(&ctx);
                     ui.close();
                 }
+                });
                 if ui.button("Models…").on_hover_text("Where each model runs (processor or graphics card), installing runtimes, converting models").clicked() {
                     self.models_ui.open = true;
                     ui.close();
-                }
-                ui.separator();
-                ui.label(RichText::new("Model roles").color(MUTED).size(11.0));
-                for c in crate::models::Capability::ALL {
-                    let mut names: Vec<String> = crate::models::providers(c).filter(|m| m.status == crate::models::Status::Available).map(|m| m.name.to_string()).collect();
-                    names.extend(crate::zoo::ZooId::ALL.iter().filter(|z| z.capabilities().contains(&c)).map(|z| z.name().to_string()));
-                    ui.label(RichText::new(format!("{}: {}", c.name(), if names.is_empty() { "—".to_string() } else { names.join(", ") })).size(11.0));
                 }
                 if ui.add_enabled(self.worker.pending() > 0, egui::Button::new("Cancel queued AI work")).clicked() {
                     self.worker.cancel();
@@ -382,6 +404,10 @@ impl App {
                     } else {
                         self.enter_review(&ctx);
                     }
+                }
+                if ui.add_enabled(has, egui::Button::new(format!("Transcription sheet…   {}", self.settings.shortcut("sheet")))).on_hover_text("Every line of the page at once, picture beside text; lines two models read the same way start ticked").clicked() {
+                    self.sheet.open = true;
+                    ui.close();
                 }
                 if ui.add_enabled(has, egui::Button::new("Progress overview…")).clicked() {
                     self.dialogs.progress = true;
@@ -491,7 +517,8 @@ impl App {
                 Tool::Polygon => ("Polygon", "Click corners; click the first corner or double-click to close. Alt+click a corner removes it."),
                 Tool::Order => ("Reading order", "Click items in the order a reader reads them. Starting a group renumbers it."),
                 Tool::Link => ("Link", "With items selected, click their parent (bubble, panel…)."),
-                Tool::AiRegion => ("AI region", "Drag around text; the model reads only that area in the background."),
+                Tool::AiRegion => ("AI region", "Drag around a text region: it is added, and charspot reads its lines, text and characters in the background."),
+                Tool::Mask => ("Mask", "Click a label, then paint its mask: B brush, E eraser, G fill, L lasso, M box, [ ] size, 1–4 kind, N next, Enter right. Drag elsewhere to move the view; Esc leaves."),
             };
             ui.label(RichText::new(name).strong().color(ACCENT));
             ui.label(RichText::new(hint).color(MUTED).size(12.0));
@@ -577,8 +604,8 @@ impl App {
             if ui.button("Import…").on_hover_text("Import pictures (copied into the project)").clicked() {
                 self.import_pictures(&ctx, false);
             }
-            if ui.button("AI on all pages").on_hover_text("Pre-annotate every page not yet run, in the background").clicked() {
-                self.ai_all_pages(&ctx);
+            if ui.button("AI on all pages").on_hover_text("Pre-annotate every page no model has looked at yet, with the local models (AI menu: steps)").clicked() {
+                self.pre_annotate_todo(&ctx);
             }
         });
         ui.add_space(4.0);
@@ -716,6 +743,7 @@ impl App {
                 (Tool::Order, Icon::Order, "Reading order: click in order", "tool_order"),
                 (Tool::Link, Icon::Link, "Link to parent", "tool_link"),
                 (Tool::AiRegion, Icon::Ai, "AI: read a region", "tool_ai_region"),
+                (Tool::Mask, Icon::Brush, "Mask: paint instance masks", "tool_mask"),
             ];
             for (t, icon, tip, action) in tools {
                 let tip = format!("{tip}  ({})", self.settings.shortcut(action));
@@ -808,11 +836,18 @@ impl App {
                 if ui.add(rv).on_hover_text("Go through annotations one by one with the keyboard (F6)").clicked() {
                     self.enter_review(&ctx);
                 }
-                let ai = egui::Button::new(RichText::new("AI pre-annotate").color(Color32::WHITE)).fill(Color32::from_rgb(120, 70, 150)).corner_radius(6.0);
-                if ui.add(ai).on_hover_text("Run the OCR model on this page in the background (Ctrl+R)").clicked() {
-                    let p = self.page;
-                    self.ai_job(p, ai::JobKind::Page);
-                    self.flash("Reading the page in the background…", &ctx);
+                if let Some(st) = self.pipeline_status() {
+                    if ui.small_button("Stop").on_hover_text("Stop pre-annotating (what is done stays)").clicked() {
+                        self.stop_pipeline();
+                    }
+                    ui.add(egui::Label::new(RichText::new(st).color(Color32::from_rgb(200, 160, 230)).size(12.0)).truncate());
+                    ui.spinner();
+                } else {
+                    let ai = egui::Button::new(RichText::new("AI pre-annotate").color(Color32::WHITE)).fill(Color32::from_rgb(120, 70, 150)).corner_radius(6.0);
+                    if ui.add(ai).on_hover_text("Run the local models on this page in the background: panels, balloons and text, lines and characters, a second reading to audit, reading order (Ctrl+R). AI menu: steps and all pages.").clicked() {
+                        let p = self.page;
+                        self.pre_annotate(&[p], &ctx);
+                    }
                 }
                 ui.add_space(6.0);
                 if icons::button(ui, Icon::Fit, 26.0, false, "Fit page  (F)").clicked() {

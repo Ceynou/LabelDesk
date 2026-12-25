@@ -177,6 +177,7 @@ impl App {
             }
         }
         ui.checkbox(&mut wf.skip_checked, "Leave out what is already checked");
+        ui.checkbox(&mut wf.least_sure_first, "Least sure transcriptions first").on_hover_text("On each page, lines the two readers read differently, the text check doubts, or the model was unsure of come first; the others follow in order of the model's confidence");
         if wf != self.settings.workflow {
             self.settings.workflow = wf;
             self.settings.save();
@@ -297,6 +298,10 @@ impl App {
                     Pass::Legibility => self.quick_card(ui, &a, "recognizability"),
                     Pass::TextType => self.quick_card(ui, &a, "classes"),
                     Pass::Confidence => self.quick_card(ui, &a, "confidence"),
+                    Pass::Masks => {
+                        self.crop(ui, &a, vec2(ui.available_width(), 120.0));
+                        self.mask_controls(ui);
+                    }
                     _ => self.rest_card(ui, &a),
                 }
                 ui.add_space(6.0);
@@ -315,6 +320,7 @@ impl App {
                 Pass::Rest => "Approve & next  ⏎",
                 Pass::MissingBoxes => "Nothing missing  ⏎",
                 Pass::ReadingOrder => "Order is right  ⏎",
+                Pass::Masks => "Mask is right  ⏎",
                 Pass::CharBoxes => "Accept & next  ⏎",
                 _ if item.annotation_id.is_none() => "Done  ⏎",
                 _ => "Right & next  ⏎",
@@ -365,7 +371,7 @@ impl App {
         let (mut t, mut s, mut rej, mut del) = (false, false, false, false);
         ui.horizontal_wrapped(|ui| {
             if tight.is_some() {
-                t = ui.add(egui::Button::new(RichText::new("Tighten to the text (green)  Ctrl+T").color(Color32::WHITE)).fill(Color32::from_rgb(40, 110, 70))).clicked();
+                t = ui.add(egui::Button::new(RichText::new("Fit to the text (green)  Ctrl+T").color(Color32::WHITE)).fill(Color32::from_rgb(40, 110, 70))).clicked();
             }
             if tilt {
                 s = ui.button("Remove the tilt").clicked();
@@ -376,7 +382,7 @@ impl App {
             del = ui.button("Delete").clicked();
         });
         if tight.is_none() {
-            ui.label(RichText::new("Already tight around the text.").color(GOOD).size(11.0));
+            ui.label(RichText::new("Already fits its text.").color(GOOD).size(11.0));
         }
         ui.label(RichText::new("Shift+arrows grow a side · Ctrl+arrows shrink it · Alt+arrows move · or drag the edges").color(MUTED).size(10.5));
         if t {
@@ -402,6 +408,62 @@ impl App {
         };
         if let Some(ai) = &a.provenance.ai {
             ui.label(RichText::new(format!("{} {} · recognition {} (model score)", ai.model, ai.model_version, ai.recognition_score.map(|s| format!("{s:.2}")).unwrap_or("—".into()))).color(MUTED).size(11.0));
+        }
+        // what an independent second model read: agreement speeds the check, a difference
+        // points at the characters to look at
+        let mut take: Option<String> = None;
+        match crate::assist::second_reading(&page, a) {
+            Some(sr) if sr.agrees => {
+                ui.label(RichText::new(format!("✔ {} reads the same", sr.model)).color(GOOD).size(12.0));
+            }
+            Some(sr) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("≠ {} reads", sr.model)).color(WARN).size(12.0));
+                    let shown = if sr.text.is_empty() { "(nothing)".to_string() } else { sr.text.clone() };
+                    if ui.button(RichText::new(shown).size(16.0)).on_hover_text("Use this reading instead").clicked() {
+                        take = Some(sr.text.clone());
+                    }
+                });
+            }
+            None if !a.text().trim().is_empty() => {
+                ui.label(RichText::new("Read by one model only (AI → Second reading of this page's lines)").color(MUTED).size(11.0));
+            }
+            None => {}
+        }
+        // the optional text check: characters a language model finds unlikely in their sentence
+        match crate::assist::text_check(&page, a) {
+            Some(c) if c.doubtful() => {
+                let vertical = a.transcription.as_ref().is_some_and(|t| matches!(t.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(super::sheet::marked_text(a.text(), &c.flags, &crate::assist::sureness(&page, a).weak, vertical && a.text().chars().count() <= 12, 16.0));
+                    if let Some(t) = super::sheet::check_doubts(ui, a.text(), &c) {
+                        take = Some(t);
+                    }
+                });
+            }
+            Some(_) => {
+                ui.label(RichText::new("✔ text check: plausible").color(MUTED).size(11.0));
+            }
+            None => {}
+        }
+        // characters the reading model was unsure of
+        let sure = crate::assist::sureness(&page, a);
+        if !sure.weak.is_empty() && !crate::assist::text_check(&page, a).is_some_and(|c| c.doubtful()) {
+            let vertical = a.transcription.as_ref().is_some_and(|t| matches!(t.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(super::sheet::marked_text(a.text(), &[], &sure.weak, vertical && a.text().chars().count() <= 12, 16.0));
+                let least = sure.weakest.unwrap_or(0.0);
+                ui.label(RichText::new(format!("the model was unsure of the orange character(s) (lowest {:.0}%)", least * 100.0)).color(super::sheet::UNSURE).size(11.0));
+            });
+        }
+        if let Some(t) = take {
+            let id = aid.clone();
+            self.op(move |p, _, _, _| {
+                if let Some(tr) = p.get_mut(&id).and_then(|x| x.transcription.as_mut()) {
+                    tr.text = t;
+                }
+            });
+            return;
         }
         ui.horizontal(|ui| {
             for (m, name) in [(TMode::Side, "Side by side"), (TMode::Compare, "Compare"), (TMode::ImageOnly, "Image only")] {
@@ -677,13 +739,18 @@ impl App {
                 let sugg = self.region_suggestions();
                 ui.label(RichText::new(format!("{} text region(s). {} group(s) of nearby lines suggested.", count(Level::Region), sugg.len())).size(13.0));
                 let sel = self.selection.len();
-                let (mut all, mut group) = (false, false);
+                let (mut all, mut group, mut ruby) = (false, false, false);
+                let ruby_regions = crate::ruby::candidate_regions(&page).len();
                 ui.horizontal_wrapped(|ui| {
                     if !sugg.is_empty() {
                         all = ui.button(format!("Create the {} suggested region(s)", sugg.len())).clicked();
                     }
                     group = ui.add_enabled(sel > 0, egui::Button::new(format!("Group the {sel} selected  Ctrl+G"))).clicked();
+                    ruby = ui.add_enabled(ruby_regions > 0, egui::Button::new(format!("Find ruby in {ruby_regions} region(s)"))).on_hover_text("Ink outside the line boxes, small and beside a line, becomes furigana boxes linked to it").clicked();
                 });
+                if ruby {
+                    self.find_ruby(None, ctx);
+                }
                 if all {
                     self.selection.clear();
                     self.make_regions(ctx);

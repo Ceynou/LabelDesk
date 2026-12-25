@@ -26,6 +26,7 @@ impl App {
         self.close_dialog(ctx);
         self.progress_dialog(ctx);
         self.find_dialog(ctx);
+        self.sheet_window(ctx);
     }
 
     fn new_project_dialog(&mut self, ctx: &egui::Context) {

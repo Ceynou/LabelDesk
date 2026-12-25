@@ -26,10 +26,12 @@ pub enum Capability {
     TextMask,
     /// Order the labels of a page.
     ReadingOrder,
+    /// Point out characters of a transcription that look wrong in context.
+    TextCheck,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 8] = [
+    pub const ALL: [Capability; 9] = [
         Capability::LineDetection,
         Capability::Recognition,
         Capability::CharDetection,
@@ -38,6 +40,7 @@ impl Capability {
         Capability::PanelDetection,
         Capability::TextMask,
         Capability::ReadingOrder,
+        Capability::TextCheck,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -49,6 +52,7 @@ impl Capability {
             Capability::PanelDetection => "Panels",
             Capability::TextMask => "Text masks",
             Capability::ReadingOrder => "Reading order",
+            Capability::TextCheck => "Text check",
         }
     }
     /// The annotation level its proposals are made at, if it proposes shapes.

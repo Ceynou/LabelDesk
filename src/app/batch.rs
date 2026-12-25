@@ -182,7 +182,7 @@ impl App {
             if tight || as_box || group.is_some() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Shape").color(MUTED));
-                    if tight && ui.button(format!("Tighten to the text  {}", self.settings.shortcut("tighten"))).on_hover_text("Shown as a green dashed outline on the page").clicked() {
+                    if tight && ui.button(format!("Fit to the text  {}", self.settings.shortcut("tighten"))).on_hover_text("Grows or shrinks the box to its strokes; shown as a green dashed outline on the page").clicked() {
                         self.tighten_selection(&ctx);
                     }
                     if as_box && ui.button("Convert to a box").on_hover_text("This quadrilateral is a rectangle; a (rotated) box is simpler to edit").clicked() {
@@ -192,6 +192,18 @@ impl App {
                         if ui.button(format!("Group {n} nearby lines into a text region  {}", self.settings.shortcut("make_regions"))).clicked() {
                             self.make_regions(&ctx);
                         }
+                    }
+                });
+            }
+            if a.level == Level::Region && page.annotations.iter().any(|l| l.level == Level::Line && l.parent.as_deref() == Some(a.id.as_str())) {
+                let has_ruby = page.annotations.iter().any(|l| l.parent.as_deref() == Some(a.id.as_str()) && assist::is_furigana(l));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Ruby").color(MUTED));
+                    if ui.add_enabled(!has_ruby, egui::Button::new("Find ruby beside the lines")).on_hover_text("Once every line box of this region is drawn: the ink left in the region outside the lines, small and right beside a line, becomes furigana boxes linked to that line").clicked() {
+                        self.find_ruby(Some(vec![a.id.clone()]), &ctx);
+                    }
+                    if has_ruby {
+                        ui.label(RichText::new("this region already has furigana").color(MUTED).size(11.0));
                     }
                 });
             }
@@ -395,7 +407,8 @@ impl App {
 }
 
 impl App {
-    /// Tightening suggestion for the selected annotation (cached until its shape changes).
+    /// Fitting suggestion for the selected annotation, grown or shrunk to its ink (cached until
+    /// its shape changes).
     pub fn tighten_suggestion(&mut self) -> Option<Geometry> {
         if self.selection.len() != 1 {
             return None;
@@ -407,12 +420,12 @@ impl App {
             }
         }
         let img = self.page_image(&a.page_id)?;
-        let s = crate::assist::tighten(&img, &a, 2.0, 2.0);
+        let s = self.cur().and_then(|p| crate::assist::fit_label(p, &img, &a));
         self.tighten_cache = Some((a.id.clone(), a.geometry.clone(), s.clone()));
         s
     }
 
-    /// Shrink the selected shapes to the ink they contain (one undo step).
+    /// Fit the selected shapes to their ink, growing or shrinking them (one undo step).
     pub fn tighten_selection(&mut self, ctx: &egui::Context) {
         let ids = self.selection.clone();
         let Some(pid) = self.cur_id() else { return };
@@ -420,19 +433,24 @@ impl App {
         self.commit();
         let mut n = 0;
         if let Some(p) = self.cur_mut() {
-            for id in &ids {
-                let Some(a) = p.get(id).cloned() else { continue };
-                if let Some(g) = crate::assist::tighten(&img, &a, 2.0, 2.0) {
-                    if let Some(x) = p.get_mut(id) {
-                        x.geometry = g;
-                        n += 1;
-                    }
-                }
-            }
+            n = crate::assist::fit_labels(p, &img, &ids);
         }
         self.refit_live(&ids);
         self.commit();
-        self.flash(if n == 0 { "Already tight: nothing to trim".to_string() } else { format!("Tightened {n} shape(s) to their text (Ctrl+Z undoes)") }, ctx);
+        self.flash(if n == 0 { "Already fitting its text: nothing to change".to_string() } else { format!("Fitted {n} shape(s) to their text (Ctrl+Z undoes)") }, ctx);
+    }
+
+    /// Fit every line and character box of this page that no person approved yet (one undo step).
+    pub fn fit_page_boxes(&mut self, ctx: &egui::Context) {
+        let Some(pid) = self.cur_id() else { return };
+        let Some(img) = self.page_image(&pid) else { return };
+        let n = self
+            .op(move |p, _, _, _| {
+                let ids: Vec<String> = p.annotations.iter().filter(|a| matches!(a.level, Level::Line | Level::Word | Level::Char) && a.review.gold.is_none() && !a.review.approvals.iter().any(|x| x.invalidated.is_none())).map(|a| a.id.clone()).collect();
+                crate::assist::fit_labels(p, &img, &ids)
+            })
+            .unwrap_or(0);
+        self.flash(if n == 0 { "Every box already fits its text".to_string() } else { format!("Fitted {n} line and character box(es) to their text (Ctrl+Z undoes)") }, ctx);
     }
 
     /// C: propose character boxes for the selected line, or accept the pending proposals.

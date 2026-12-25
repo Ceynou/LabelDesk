@@ -1466,10 +1466,11 @@ pub enum Pass {
     Confidence,
     Rest,
     ReadingOrder,
+    Masks,
 }
 
 impl Pass {
-    pub const ALL: [Pass; 13] = [
+    pub const ALL: [Pass; 14] = [
         Pass::LineBoxes,
         Pass::MissingBoxes,
         Pass::Reread,
@@ -1483,6 +1484,7 @@ impl Pass {
         Pass::Confidence,
         Pass::Rest,
         Pass::ReadingOrder,
+        Pass::Masks,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -1499,6 +1501,7 @@ impl Pass {
             Pass::Confidence => "Confidence",
             Pass::Rest => "Everything else & approve",
             Pass::ReadingOrder => "Reading order",
+            Pass::Masks => "Masks",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -1516,6 +1519,7 @@ impl Pass {
             Pass::Confidence => "Are you certain of this line? Refine uncertain answers later.",
             Pass::Rest => "Answer what is still open and approve each label.",
             Pass::ReadingOrder => "Now that every box exists, the reading order is suggested inside each parent; fix it with Alt+arrows and accept.",
+            Pass::Masks => "Last, check each label's mask of text pixels: paint with the mouse, right-drag to erase, or take it from the picture. Enter accepts.",
         }
     }
     pub fn per_page(self) -> bool {
@@ -1548,6 +1552,13 @@ pub struct Workflow {
     /// Leave out labels whose step was already confirmed.
     #[serde(default = "yes")]
     pub skip_checked: bool,
+    /// Transcriptions come least sure first (readers differ, text check doubts, unsure
+    /// characters), not in reading order.
+    #[serde(default = "yes")]
+    pub least_sure_first: bool,
+    /// How many passes the app had when this was saved (see `upgrade`).
+    #[serde(default = "known_default")]
+    pub known: usize,
 }
 
 fn yes() -> bool {
@@ -1556,11 +1567,25 @@ fn yes() -> bool {
 
 impl Default for Workflow {
     fn default() -> Self {
-        Workflow { passes: Pass::ALL.to_vec(), missing_at_end: false, skip_checked: true }
+        Workflow { passes: Pass::ALL.to_vec(), missing_at_end: false, skip_checked: true, least_sure_first: true, known: Pass::ALL.len() }
     }
 }
 
+fn known_default() -> usize {
+    13
+}
+
 impl Workflow {
+    /// Passes added to the app after this workflow was saved are switched on once.
+    pub fn upgrade(&mut self) {
+        for p in Pass::ALL.iter().skip(self.known) {
+            if !self.passes.contains(p) {
+                self.passes.push(*p);
+            }
+        }
+        self.known = Pass::ALL.len();
+    }
+
     /// The passes in the order they run on a page.
     pub fn order(&self) -> Vec<Pass> {
         let mut v: Vec<Pass> = Pass::ALL.iter().copied().filter(|p| self.passes.contains(p)).collect();
@@ -1618,6 +1643,7 @@ pub fn pass_checked(pass: Pass, a: &Annotation, page: &PageFile, cfg: &ProjectCo
         Pass::TextType => !a.classes.is_empty() && confirmed("classes"),
         Pass::Confidence => a.confidence.transcription.is_some() || a.confidence.geometry.is_some(),
         Pass::Rest => a.review.state >= ReviewState::HumanReviewed && !a.review.needs_rereview && blocking(&needs(a, page, cfg), &cfg.quick).is_empty(),
+        Pass::Masks => confirmed("masks"),
         _ => false,
     }
 }
@@ -1641,12 +1667,19 @@ fn region_units<'a>(page: &'a PageFile) -> Vec<&'a Annotation> {
 }
 
 /// Labels a pass visits on a page, in reading order.
-pub fn pass_items(page: &PageFile, cfg: &ProjectConfig, pass: Pass, filter: Option<&BTreeSet<String>>, skip_checked: bool) -> Vec<String> {
+/// `least_sure`: transcriptions come least sure first (see `doubt`) instead of in reading order.
+pub fn pass_items(page: &PageFile, cfg: &ProjectConfig, pass: Pass, filter: Option<&BTreeSet<String>>, skip_checked: bool, least_sure: bool) -> Vec<String> {
     let mut v: Vec<&Annotation> = match pass {
         Pass::LineBoxes | Pass::Transcription | Pass::Confidence => page.annotations.iter().filter(|a| a.level == Level::Line).collect(),
         Pass::CharBoxes => page.annotations.iter().filter(|a| a.level == Level::Line && !a.text().trim().is_empty() && cfg.requirement(Level::Char, &a.classes) != Requirement::Disabled).collect(),
         Pass::Legibility | Pass::TextType => region_units(page),
         Pass::Rest => page.annotations.iter().filter(|a| a.level != Level::Char && a.level != Level::Page).collect(),
+        // labels with masks, and every line once the page has masks at all (a text mask run or
+        // masks made by hand)
+        Pass::Masks => {
+            let page_has = page.annotations.iter().any(|a| !a.masks.is_empty()) || page.inference_runs.iter().any(|r| r.config.contains_key("mask"));
+            page.annotations.iter().filter(|a| !a.masks.is_empty() || (page_has && a.level == Level::Line)).collect()
+        }
         _ => Vec::new(),
     };
     v.retain(|a| filter.is_none_or(|f| f.contains(&a.id)));
@@ -1654,11 +1687,16 @@ pub fn pass_items(page: &PageFile, cfg: &ProjectConfig, pass: Pass, filter: Opti
         v.retain(|a| !pass_checked(pass, a, page, cfg));
     }
     v.sort_by_cached_key(|a| reading_key(page, a));
+    if least_sure && matches!(pass, Pass::Transcription | Pass::Reread) {
+        let mut keyed: Vec<(f64, &Annotation)> = v.into_iter().map(|a| (doubt(page, a).0, a)).collect();
+        keyed.sort_by(|x, y| y.0.total_cmp(&x.0));
+        v = keyed.into_iter().map(|x| x.1).collect();
+    }
     v.into_iter().map(|a| a.id.clone()).collect()
 }
 
 /// Steps of the given passes on a page (page passes are skipped when a filter is set).
-pub fn page_steps(page: &PageFile, cfg: &ProjectConfig, passes: &[Pass], filter: Option<&BTreeSet<String>>, skip_checked: bool) -> Vec<QueueItem> {
+pub fn page_steps(page: &PageFile, cfg: &ProjectConfig, passes: &[Pass], filter: Option<&BTreeSet<String>>, skip_checked: bool, least_sure: bool) -> Vec<QueueItem> {
     let mut out = Vec::new();
     for &pass in passes {
         if pass.per_page() {
@@ -1667,7 +1705,7 @@ pub fn page_steps(page: &PageFile, cfg: &ProjectConfig, passes: &[Pass], filter:
             }
             continue;
         }
-        for id in pass_items(page, cfg, pass, filter, skip_checked) {
+        for id in pass_items(page, cfg, pass, filter, skip_checked, least_sure) {
             out.push(QueueItem { page_id: page.page_id.clone(), annotation_id: Some(id), pass });
         }
     }
@@ -1894,76 +1932,6 @@ pub fn quad_to_box(g: &Geometry) -> Option<Geometry> {
     let Geometry::Quad { points } = g else { return None };
     let (x, y, w, h, rotation_deg) = geom::quad_as_box(points, 2.5, 0.04)?;
     Some(Geometry::Box { x: geom::r2(x), y: geom::r2(y), w: geom::r2(w), h: geom::r2(h), rotation_deg: geom::r2(rotation_deg) })
-}
-
-/// Suggest a tighter shape around the ink inside an annotation (never larger than it is).
-/// Works in the shape's own frame, so rotated boxes and quadrilaterals stay rotated.
-/// Returns None when the shape already fits within `min_gain` pixels on every side.
-pub fn tighten(img: &image::RgbaImage, a: &Annotation, pad: f64, min_gain: f64) -> Option<Geometry> {
-    let q = a.geometry.corners()?;
-    let (fw, fh) = geom::proposed_size(&q);
-    if fw < 4 || fh < 4 {
-        return None;
-    }
-    // sample the shape at most ~600 px on its long side
-    let scale = (600.0 / fw.max(fh) as f64).min(1.0);
-    let (w, h) = (((fw as f64 * scale).round() as u32).max(4), ((fh as f64 * scale).round() as u32).max(4));
-    let flat = geom::warp_quad(img, &q, w, h)?;
-    let lum = |p: &image::Rgba<u8>| 0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64;
-    let mut border: Vec<f64> = Vec::new();
-    for x in 0..w {
-        border.push(lum(flat.get_pixel(x, 0)));
-        border.push(lum(flat.get_pixel(x, h - 1)));
-    }
-    for y in 0..h {
-        border.push(lum(flat.get_pixel(0, y)));
-        border.push(lum(flat.get_pixel(w - 1, y)));
-    }
-    border.sort_by(|a, b| a.total_cmp(b));
-    let bg = border[border.len() / 2];
-    let darkest = flat.pixels().map(lum).fold(255.0, f64::min);
-    let lightest = flat.pixels().map(lum).fold(0.0, f64::max);
-    let contrast = (bg - darkest).max(lightest - bg);
-    if contrast < 40.0 {
-        return None;
-    }
-    let thr = (contrast * 0.45).max(35.0);
-    let mut cols = vec![0u32; w as usize];
-    let mut rows = vec![0u32; h as usize];
-    for (x, y, p) in flat.enumerate_pixels() {
-        if (lum(p) - bg).abs() > thr {
-            cols[x as usize] += 1;
-            rows[y as usize] += 1;
-        }
-    }
-    // ignore specks: a column/row counts when it holds a few ink pixels
-    let (cmin, rmin) = ((h / 40).max(1), (w / 40).max(1));
-    let first = |v: &[u32], m: u32| v.iter().position(|c| *c >= m);
-    let last = |v: &[u32], m: u32| v.iter().rposition(|c| *c >= m);
-    let (u0, u1, v0, v1) = (first(&cols, cmin)?, last(&cols, cmin)?, first(&rows, rmin)?, last(&rows, rmin)?);
-    let pu = pad * scale;
-    let (u0, u1) = ((u0 as f64 - pu).max(0.0), (u1 as f64 + 1.0 + pu).min(w as f64));
-    let (v0, v1) = ((v0 as f64 - pu).max(0.0), (v1 as f64 + 1.0 + pu).min(h as f64));
-    let gain = [u0, w as f64 - u1, v0, h as f64 - v1].iter().fold(0.0f64, |m, g| m.max(*g)) / scale;
-    if gain < min_gain || u1 - u0 < 2.0 || v1 - v0 < 2.0 {
-        return None;
-    }
-    let at = |u: f64, v: f64| {
-        let (u, v) = (u / w as f64, v / h as f64);
-        let top = [q[0][0] + (q[1][0] - q[0][0]) * u, q[0][1] + (q[1][1] - q[0][1]) * u];
-        let bot = [q[3][0] + (q[2][0] - q[3][0]) * u, q[3][1] + (q[2][1] - q[3][1]) * u];
-        [geom::r2(top[0] + (bot[0] - top[0]) * v), geom::r2(top[1] + (bot[1] - top[1]) * v)]
-    };
-    let nq = [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)];
-    Some(match &a.geometry {
-        Geometry::Box { rotation_deg, .. } => {
-            let (bw, bh) = (geom::dist(nq[0], nq[1]), geom::dist(nq[0], nq[3]));
-            let cx = nq.iter().map(|p| p[0]).sum::<f64>() / 4.0;
-            let cy = nq.iter().map(|p| p[1]).sum::<f64>() / 4.0;
-            Geometry::Box { x: geom::r2(cx - bw / 2.0), y: geom::r2(cy - bh / 2.0), w: geom::r2(bw), h: geom::r2(bh), rotation_deg: *rotation_deg }
-        }
-        _ => Geometry::Quad { points: nq },
-    })
 }
 
 /// Keep untouched character proposals fitted to their line while the line is being resized or
@@ -2336,4 +2304,414 @@ pub fn nudge_shape(g: &Geometry, side: Side, d: f64, whole: bool) -> Geometry {
             }
         }
     }
+}
+
+// --------------------------------------------------------------------------- second readings
+
+/// The text a reading comparison looks at: no spaces or line breaks, full-width letters, digits
+/// and punctuation as their plain forms (`？` = `?`), so two readers that only lay text out
+/// differently count as agreeing.
+pub fn text_key(t: &str) -> String {
+    t.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c as u32 {
+            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// Two readings say the same thing (see [`text_key`]).
+pub fn same_reading(a: &str, b: &str) -> bool {
+    text_key(a) == text_key(b)
+}
+
+/// What an independent second model read for a label, for auditing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecondReading {
+    /// The model that read it the second time.
+    pub model: String,
+    pub text: String,
+    /// It says the same as the label's current text.
+    pub agrees: bool,
+    pub score: Option<f64>,
+}
+
+/// The latest reading of `a` by a model other than the one that proposed its text: a
+/// second-reading run, or a "read again" of this label. `None` when no other model read it.
+pub fn second_reading(page: &PageFile, a: &Annotation) -> Option<SecondReading> {
+    let first = a.provenance.ai.as_ref().map(|x| x.model.as_str()).unwrap_or("");
+    for run in page.inference_runs.iter().rev() {
+        if run.model.name == first {
+            continue;
+        }
+        let own = matches!(&run.scope, RunScope::Annotation { annotation_id, .. } if *annotation_id == a.id);
+        let p = if own && run.predictions.len() == 1 && run.predictions[0].level.is_none() {
+            run.predictions.first()
+        } else if run.config.get("task").and_then(|t| t.as_str()) == Some(crate::ai::SECOND_READING) {
+            run.predictions.iter().find(|p| p.annotation_id.as_deref() == Some(a.id.as_str()))
+        } else {
+            None
+        };
+        if let Some(p) = p {
+            return Some(SecondReading { model: run.model.name.clone(), text: p.text.clone(), agrees: same_reading(&p.text, a.text()), score: p.recognition_score });
+        }
+    }
+    None
+}
+
+/// What the text check said about a line's current text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextCheck {
+    pub model: String,
+    /// Doubtful characters (empty: the text looks plausible).
+    pub flags: Vec<crate::textcheck::Flag>,
+}
+
+impl TextCheck {
+    pub fn doubtful(&self) -> bool {
+        !self.flags.is_empty()
+    }
+    /// The text with the suggestions put in, when there are any.
+    pub fn suggested(&self, text: &str) -> Option<String> {
+        let s = crate::textcheck::suggested_text(text, &self.flags);
+        (s != text).then_some(s)
+    }
+}
+
+/// The latest text check of `a`, when it checked the text the label has now (an edit since makes
+/// it out of date: `None`).
+pub fn text_check(page: &PageFile, a: &Annotation) -> Option<TextCheck> {
+    for run in page.inference_runs.iter().rev() {
+        if run.config.get("task").and_then(|t| t.as_str()) != Some(crate::ai::TEXT_CHECK) {
+            continue;
+        }
+        let Some(p) = run.predictions.iter().find(|p| p.annotation_id.as_deref() == Some(a.id.as_str())) else { continue };
+        if p.text != a.text() {
+            return None;
+        }
+        let flags = run.config.get("flags").and_then(|f| f.get(&a.id)).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        return Some(TextCheck { model: run.model.name.clone(), flags });
+    }
+    None
+}
+
+// ------------------------------------------------------------------ model confidence
+
+/// Below this score the reading model was unsure of a character: it is marked and its line
+/// comes first when the least sure lines are checked first.
+pub const WEAK_CHAR: f64 = 0.7;
+/// A line starts ticked on the transcription sheet only when its least sure character is at
+/// least this sure (and the two readers agree).
+pub const SURE_LINE: f64 = 0.85;
+
+/// How sure the reading model was of a line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sureness {
+    /// The score of its least sure character (or the line's own score without character boxes).
+    pub weakest: Option<f64>,
+    /// (grapheme index in the line's text, score) of characters below `WEAK_CHAR`.
+    pub weak: Vec<(usize, f64)>,
+}
+
+/// The reading model's scores of a line's characters (its character boxes, in reading order,
+/// paired with the line's non-space graphemes when they still say the same thing).
+pub fn sureness(page: &PageFile, a: &Annotation) -> Sureness {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut kids: Vec<&Annotation> = page.annotations.iter().filter(|c| c.level == Level::Char && c.parent.as_deref() == Some(a.id.as_str())).collect();
+    kids.sort_by_cached_key(|c| reading_key(page, c));
+    let scored: Vec<(&str, f64)> = kids.iter().filter_map(|c| c.provenance.ai.as_ref().and_then(|x| x.detection_score).map(|s| (c.text(), s))).collect();
+    if scored.is_empty() || scored.len() != kids.len() {
+        let own = a.provenance.ai.as_ref().and_then(|x| x.recognition_score);
+        return Sureness { weakest: own, weak: Vec::new() };
+    }
+    let graphemes: Vec<(usize, &str)> = a.text().graphemes(true).enumerate().filter(|(_, g)| !g.trim().is_empty()).collect();
+    let mut weak = Vec::new();
+    let mut weakest = f64::INFINITY;
+    let lined_up = graphemes.len() == scored.len();
+    for (k, (t, s)) in scored.iter().enumerate() {
+        // a character a person retyped is no longer the model's: its score does not count
+        if lined_up && graphemes[k].1 != *t {
+            continue;
+        }
+        weakest = weakest.min(*s);
+        if lined_up && *s < WEAK_CHAR {
+            weak.push((graphemes[k].0, *s));
+        }
+    }
+    Sureness { weakest: weakest.is_finite().then_some(weakest), weak }
+}
+
+/// How much a line needs a person's eye, highest first, with the reasons (for ordering the
+/// audit: lines the readers disagree on, the text check doubts, or the model was unsure of).
+pub fn doubt(page: &PageFile, a: &Annotation) -> (f64, Vec<&'static str>) {
+    if a.text().trim().is_empty() {
+        return (5.0, vec!["no text"]);
+    }
+    let mut d = 0.0;
+    let mut why = Vec::new();
+    match second_reading(page, a) {
+        Some(s) if !s.agrees => {
+            d += 2.0;
+            why.push("the readers differ");
+        }
+        None => {
+            d += 0.3;
+            why.push("read by one model");
+        }
+        _ => {}
+    }
+    if text_check(page, a).is_some_and(|c| c.doubtful()) {
+        d += 1.5;
+        why.push("the text check doubts it");
+    }
+    if let Some(w) = sureness(page, a).weakest {
+        if w < WEAK_CHAR {
+            d += 1.0 + (WEAK_CHAR - w);
+            why.push("the model was unsure of a character");
+        } else {
+            d += (1.0 - w) * 0.5;
+        }
+    }
+    (d, why)
+}
+
+// ------------------------------------------------------------------ fitting boxes to the ink
+
+/// Fit a box to the ink it holds: shrink it to its strokes, and grow it over strokes it cuts
+/// off (a character clipped by a few pixels, a dakuten left outside). Works in the shape's own
+/// frame, so rotated boxes and quadrilaterals keep their angle.
+///
+/// The area around the box (a margin of about 60% of its short side) is thresholded
+/// against its background; each connected stroke that lies mostly inside the box belongs to
+/// it. For a character, small strokes just beside those (dakuten, dots) are added too, as long
+/// as they lie inside `within` (its line: furigana beside the line stays out). Strokes that run
+/// out of the searched area (balloon outlines, panel borders) or sit in a neighbour's box
+/// (`others`: the boxes of the same kind next to it) stay out. `None` when no side would move
+/// by `min_gain` pixels or more.
+pub fn fit_to_ink(img: &image::RgbaImage, a: &Annotation, others: &[Geometry], within: Option<&Geometry>, pad: f64, min_gain: f64) -> Option<Geometry> {
+    let q = a.geometry.corners()?;
+    let (fw, fh) = geom::proposed_size(&q);
+    let (fw, fh) = (fw as f64, fh as f64);
+    if fw < 3.0 || fh < 3.0 {
+        return None;
+    }
+    let m = (fw.min(fh) * 0.6).clamp(8.0, 64.0);
+    // a point of the shape's frame (u across, v down, in pixels; outside the shape too)
+    let at = |u: f64, v: f64| -> P {
+        let (u, v) = (u / fw, v / fh);
+        let top = [q[0][0] + (q[1][0] - q[0][0]) * u, q[0][1] + (q[1][1] - q[0][1]) * u];
+        let bot = [q[3][0] + (q[2][0] - q[3][0]) * u, q[3][1] + (q[2][1] - q[3][1]) * u];
+        [top[0] + (bot[0] - top[0]) * v, top[1] + (bot[1] - top[1]) * v]
+    };
+    let eq = [at(-m, -m), at(fw + m, -m), at(fw + m, fh + m), at(-m, fh + m)];
+    let (ew, eh) = (fw + 2.0 * m, fh + 2.0 * m);
+    let scale = (600.0 / ew.max(eh)).min(2.0);
+    let (w, h) = (((ew * scale).round() as u32).max(4), ((eh * scale).round() as u32).max(4));
+    let flat = geom::warp_quad(img, &eq, w, h)?;
+    let lum: Vec<f64> = flat.pixels().map(|p| {
+        let al = p[3] as f64 / 255.0;
+        (0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64) * al + 255.0 * (1.0 - al)
+    }).collect();
+    let mut sorted = lum.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let bg = sorted[n / 2];
+    // the ink's own colour (its extreme half-percent), so the threshold barely depends on how
+    // much background the searched area holds: fitting twice gives the same box
+    let (lo_ink, hi_ink) = (sorted[n / 200], sorted[n - 1 - n / 200]);
+    let dark = bg - lo_ink >= hi_ink - bg;
+    let contrast = if dark { bg - lo_ink } else { hi_ink - bg };
+    if contrast < 40.0 {
+        return None;
+    }
+    let thr = (contrast * 0.5).max(35.0);
+    let ink: Vec<bool> = lum.iter().map(|l| if dark { *l < bg - thr } else { *l > bg + thr }).collect();
+    let (wi, hi) = (w as usize, h as usize);
+    // the box itself and the neighbours' boxes, in the flat picture
+    let own = [m * scale, m * scale, (m + fw) * scale, (m + fh) * scale];
+    let to_flat = geom::homography(&eq, &[[0.0, 0.0], [w as f64, 0.0], [w as f64, h as f64], [0.0, h as f64]])?;
+    let neighbours: Vec<[f64; 4]> = others
+        .iter()
+        .filter_map(|g| {
+            let c = g.corners().unwrap_or_else(|| {
+                let (lo, hi) = g.bounds();
+                [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]
+            });
+            let f: Vec<P> = c.iter().map(|p| geom::apply_h(&to_flat, *p)).collect();
+            let b = [f.iter().map(|p| p[0]).fold(f64::MAX, f64::min), f.iter().map(|p| p[1]).fold(f64::MAX, f64::min), f.iter().map(|p| p[0]).fold(f64::MIN, f64::max), f.iter().map(|p| p[1]).fold(f64::MIN, f64::max)];
+            (b[2] > 0.0 && b[3] > 0.0 && b[0] < w as f64 && b[1] < h as f64).then_some(b)
+        })
+        .collect();
+    let inside = |b: &[f64; 4], x: f64, y: f64| x >= b[0] && x < b[2] && y >= b[1] && y < b[3];
+    let parent: Option<[f64; 4]> = within.map(|g| {
+        let c = g.corners().unwrap_or_else(|| {
+            let (lo, hi) = g.bounds();
+            [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]
+        });
+        let f: Vec<P> = c.iter().map(|p| geom::apply_h(&to_flat, *p)).collect();
+        [f.iter().map(|p| p[0]).fold(f64::MAX, f64::min), f.iter().map(|p| p[1]).fold(f64::MAX, f64::min), f.iter().map(|p| p[0]).fold(f64::MIN, f64::max), f.iter().map(|p| p[1]).fold(f64::MIN, f64::max)]
+    });
+    // connected strokes (8-neighbours)
+    struct Comp {
+        n: usize,
+        inn: usize,
+        b: [usize; 4],
+        edge: bool,
+        sx: f64,
+        sy: f64,
+    }
+    let mut label = vec![u32::MAX; wi * hi];
+    let mut comps: Vec<Comp> = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..wi * hi {
+        if !ink[start] || label[start] != u32::MAX {
+            continue;
+        }
+        let id = comps.len() as u32;
+        let mut c = Comp { n: 0, inn: 0, b: [usize::MAX, usize::MAX, 0, 0], edge: false, sx: 0.0, sy: 0.0 };
+        label[start] = id;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % wi, i / wi);
+            c.n += 1;
+            c.sx += x as f64;
+            c.sy += y as f64;
+            c.b = [c.b[0].min(x), c.b[1].min(y), c.b[2].max(x), c.b[3].max(y)];
+            if inside(&own, x as f64 + 0.5, y as f64 + 0.5) {
+                c.inn += 1;
+            }
+            if x == 0 || y == 0 || x + 1 == wi || y + 1 == hi {
+                c.edge = true;
+            }
+            for dy in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                    if nx < 0 || ny < 0 || nx >= wi as i64 || ny >= hi as i64 {
+                        continue;
+                    }
+                    let j = ny as usize * wi + nx as usize;
+                    if ink[j] && label[j] == u32::MAX {
+                        label[j] = id;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        comps.push(c);
+    }
+    // specks smaller than about 2×2 page pixels are noise
+    let speck = ((2.0 * scale) * (2.0 * scale)).max(2.0) as usize;
+    let centre = |c: &Comp| (c.sx / c.n as f64 + 0.5, c.sy / c.n as f64 + 0.5);
+    let neighbours_own = |c: &Comp| {
+        let (x, y) = centre(c);
+        !inside(&own, x, y) && neighbours.iter().any(|b| inside(b, x, y))
+    };
+    let (bw, bh) = (own[2] - own[0], own[3] - own[1]);
+    let mut keep = vec![false; comps.len()];
+    for (k, c) in comps.iter().enumerate() {
+        if c.n < speck || c.inn == 0 {
+            continue;
+        }
+        let frac = c.inn as f64 / c.n as f64;
+        let (cw, ch) = ((c.b[2] - c.b[0] + 1) as f64, (c.b[3] - c.b[1] + 1) as f64);
+        // outlines and borders running through: they leave the searched area or dwarf the box
+        if (c.edge && frac < 0.8) || ((cw > bw * 2.5 || ch > bh * 2.5) && frac < 0.8) {
+            continue;
+        }
+        // thin strokes cut by the box: how much of the stroke's own extent lies in the box
+        let ix = (own[2].min(c.b[2] as f64 + 1.0) - own[0].max(c.b[0] as f64)).max(0.0);
+        let iy = (own[3].min(c.b[3] as f64 + 1.0) - own[1].max(c.b[1] as f64)).max(0.0);
+        let overlap = ix * iy / (cw * ch);
+        let enough = frac >= 0.35 || overlap >= 0.4 || c.inn as f64 >= (bw * bh * 0.02).max(6.0 * scale * scale);
+        if enough && !(neighbours_own(c) && frac < 0.6) {
+            keep[k] = true;
+        }
+    }
+    if !keep.iter().any(|k| *k) {
+        return None;
+    }
+    let union = |keep: &[bool]| {
+        let mut u = [usize::MAX, usize::MAX, 0usize, 0usize];
+        for (k, c) in comps.iter().enumerate() {
+            if keep[k] {
+                u = [u[0].min(c.b[0]), u[1].min(c.b[1]), u[2].max(c.b[2]), u[3].max(c.b[3])];
+            }
+        }
+        u
+    };
+    // small strokes right beside what belongs to a character (dakuten, dots of i and j)
+    let u = union(&keep);
+    let (uw, uh) = ((u[2] - u[0] + 1) as f64, (u[3] - u[1] + 1) as f64);
+    let kept_n: usize = comps.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c.n).sum();
+    let gap = uw.min(uh) * 0.35;
+    for (k, c) in comps.iter().enumerate() {
+        if a.level != Level::Char || keep[k] || c.edge || c.n < speck || neighbours_own(c) {
+            continue;
+        }
+        let (x, y) = centre(c);
+        if parent.is_some_and(|b| !inside(&b, x, y)) {
+            continue;
+        }
+        let (cw, ch) = ((c.b[2] - c.b[0] + 1) as f64, (c.b[3] - c.b[1] + 1) as f64);
+        let dx = (u[0] as f64 - c.b[2] as f64).max(c.b[0] as f64 - u[2] as f64).max(0.0);
+        let dy = (u[1] as f64 - c.b[3] as f64).max(c.b[1] as f64 - u[3] as f64).max(0.0);
+        // small in one direction at least (a dakuten, the top dash of う), never a whole character
+        if (cw <= uw * 0.6 || ch <= uh * 0.6) && c.n * 2 <= kept_n && dx.max(dy) <= gap {
+            keep[k] = true;
+        }
+    }
+    let u = union(&keep);
+    let ps = pad * scale;
+    let fit = [(u[0] as f64 - ps).max(0.0), (u[1] as f64 - ps).max(0.0), (u[2] as f64 + 1.0 + ps).min(w as f64), (u[3] as f64 + 1.0 + ps).min(h as f64)];
+    let gain = (0..4).map(|i| (fit[i] - own[i]).abs()).fold(0.0f64, f64::max) / scale;
+    if gain < min_gain || fit[2] - fit[0] < 2.0 || fit[3] - fit[1] < 2.0 {
+        return None;
+    }
+    // back to the shape's frame, then to the page
+    let f = |x: f64| x / scale - m;
+    let r = |p: P| [geom::r2(p[0]), geom::r2(p[1])];
+    let nq = [r(at(f(fit[0]), f(fit[1]))), r(at(f(fit[2]), f(fit[1]))), r(at(f(fit[2]), f(fit[3]))), r(at(f(fit[0]), f(fit[3])))];
+    Some(match &a.geometry {
+        Geometry::Box { rotation_deg, .. } => {
+            let (bw, bh) = (geom::dist(nq[0], nq[1]), geom::dist(nq[0], nq[3]));
+            let cx = nq.iter().map(|p| p[0]).sum::<f64>() / 4.0;
+            let cy = nq.iter().map(|p| p[1]).sum::<f64>() / 4.0;
+            Geometry::Box { x: geom::r2(cx - bw / 2.0), y: geom::r2(cy - bh / 2.0), w: geom::r2(bw), h: geom::r2(bh), rotation_deg: *rotation_deg }
+        }
+        _ => Geometry::Quad { points: nq },
+    })
+}
+
+/// The boxes a fitted box must not take strokes from: the other labels of its level with the
+/// same parent.
+pub fn fit_neighbours(page: &PageFile, a: &Annotation) -> Vec<Geometry> {
+    page.annotations.iter().filter(|x| x.id != a.id && x.level == a.level && x.parent == a.parent).map(|x| x.geometry.clone()).collect()
+}
+
+/// Fit one label to its ink on its page (neighbours and, for characters, the line taken into
+/// account). Characters get 1 px of margin, other boxes 2 px.
+pub fn fit_label(page: &PageFile, img: &image::RgbaImage, a: &Annotation) -> Option<Geometry> {
+    let others = fit_neighbours(page, a);
+    let within = (a.level == Level::Char).then(|| a.parent.as_deref().and_then(|p| page.get(p)).map(|p| &p.geometry)).flatten();
+    let (pad, gain) = if a.level == Level::Char { (1.0, 1.0) } else { (2.0, 1.5) };
+    fit_to_ink(img, a, &others, within, pad, gain)
+}
+
+/// Fit these labels to their ink (characters first, so their lines fit around the final
+/// characters). Returns how many changed.
+pub fn fit_labels(page: &mut PageFile, img: &image::RgbaImage, ids: &[String]) -> usize {
+    let mut ids: Vec<&String> = ids.iter().collect();
+    ids.sort_by_key(|id| page.get(id).map(|a| a.level != Level::Char).unwrap_or(true));
+    let mut n = 0;
+    for id in ids {
+        let Some(a) = page.get(id).cloned() else { continue };
+        if let Some(g) = fit_label(page, img, &a) {
+            if let Some(x) = page.get_mut(id) {
+                x.geometry = g;
+                n += 1;
+            }
+        }
+    }
+    n
 }

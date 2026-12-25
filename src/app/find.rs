@@ -21,6 +21,13 @@ pub enum Crit {
     Uncertain,
     Origin(Origin),
     Comment,
+    Mask,
+    /// A second model read it the same way (`true`) or differently (`false`).
+    SecondReading(bool),
+    /// The text check doubts its current text (`true`) or found it plausible (`false`).
+    TextCheck(bool),
+    /// The reading model's least sure character is below this score.
+    Unsure(f64),
 }
 
 impl Crit {
@@ -38,6 +45,10 @@ impl Crit {
             Crit::Uncertain => "Marked uncertain",
             Crit::Origin(_) => "Made by",
             Crit::Comment => "Has comments",
+            Crit::Mask => "Has a mask",
+            Crit::SecondReading(_) => "Second model",
+            Crit::TextCheck(_) => "Text check",
+            Crit::Unsure(_) => "Model sure below",
         }
     }
 }
@@ -85,6 +96,10 @@ pub fn meets(c: &Crit, a: &Annotation, page: &PageFile, cfg: &ProjectConfig, pro
         }
         Crit::Origin(o) => a.provenance.origin == *o,
         Crit::Comment => !a.review.notes.is_empty(),
+        Crit::Mask => !a.masks.is_empty(),
+        Crit::SecondReading(agrees) => crate::assist::second_reading(page, a).is_some_and(|s| s.agrees == *agrees),
+        Crit::TextCheck(doubts) => crate::assist::text_check(page, a).is_some_and(|c| c.doubtful() == *doubts),
+        Crit::Unsure(t) => crate::assist::sureness(page, a).weakest.is_some_and(|w| w < *t),
     }
 }
 
@@ -224,6 +239,21 @@ impl App {
                                 }
                             });
                         }
+                        Crit::SecondReading(agrees) => {
+                            search |= ui.selectable_value(agrees, false, "reads it differently").changed();
+                            search |= ui.selectable_value(agrees, true, "reads the same").changed();
+                        }
+                        Crit::Unsure(t) => {
+                            let mut pct = (*t * 100.0) as f32;
+                            if ui.add(egui::Slider::new(&mut pct, 10.0..=99.0).suffix("%")).changed() {
+                                *t = (pct as f64 / 100.0).clamp(0.1, 0.99);
+                                search = true;
+                            }
+                        }
+                        Crit::TextCheck(doubts) => {
+                            search |= ui.selectable_value(doubts, true, "doubts a character").changed();
+                            search |= ui.selectable_value(doubts, false, "found it plausible").changed();
+                        }
                         _ => {}
                     }
                     if ui.small_button("✕").clicked() {
@@ -253,6 +283,11 @@ impl App {
                     ("uncertain", Crit::Uncertain),
                     ("made by", Crit::Origin(Origin::Ai)),
                     ("comments", Crit::Comment),
+                    ("mask", Crit::Mask),
+                    ("models differ", Crit::SecondReading(false)),
+                    ("models agree", Crit::SecondReading(true)),
+                    ("text check doubts", Crit::TextCheck(true)),
+                    ("model unsure", Crit::Unsure(crate::assist::WEAK_CHAR)),
                 ] {
                     if ui.small_button(name).clicked() {
                         self.find.conds.push(Cond { crit: c, not: false });

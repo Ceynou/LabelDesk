@@ -42,7 +42,7 @@ impl App {
     pub(super) fn inspector(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            for (t, name) in [(Tab::Text, "Annotation"), (Tab::Review, "Review"), (Tab::Flatten, "Flatten"), (Tab::Page, "Page")] {
+            for (t, name) in [(Tab::Text, "Annotation"), (Tab::Review, "Review"), (Tab::Flatten, "Flatten"), (Tab::Mask, "Mask"), (Tab::Page, "Page")] {
                 let on = self.tab == t;
                 let b = egui::Button::new(RichText::new(name).color(if on { Color32::WHITE } else { MUTED })).fill(if on { ACCENT } else { PANEL_BG2 }).corner_radius(6.0);
                 if ui.add(b).clicked() {
@@ -55,6 +55,7 @@ impl App {
             Tab::Text => self.tab_text(ui),
             Tab::Review => self.tab_review(ui),
             Tab::Flatten => self.tab_flatten(ui),
+            Tab::Mask => self.tab_mask(ui),
             Tab::Page => self.tab_page(ui),
         });
     }

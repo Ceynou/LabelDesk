@@ -146,6 +146,28 @@ converted models, the converted copy that ran (`converted_onnx`, `ncnn_param`, `
 `model.runtime` says what ran it (ONNX Runtime on the processor, or ncnn on a named graphics
 card). Text-mask runs record the page mask in `config.mask` (`path`, `sha256`, `size`) and give
 lines and regions an `ink` entry in `masks` with their part of it.
+Runs whose line and character boxes were fitted to the ink as they arrived record
+`config.fitted_to_ink` (`boxes`, `how`); the predictions keep the model's own boxes. Character
+proposals from charspot keep its score in `provenance.ai.detection_score`, which the audit uses
+to show unsure characters and to put the least sure lines first.
+Second-reading runs (`config.task` = `second reading`, scope `page`) hold one prediction per
+line another model read again, with its `annotation_id`: `reason` = `agrees` when it says the same
+as the line (ignoring spaces and full-/half-width forms), otherwise its text was added to the
+line's `transcription.alternatives`. Text-check runs (`config.task` = `text check`, scope `page`,
+model `muscgab/modernbert-large-japanese-manga-char`) change nothing: one prediction per checked
+line with its `annotation_id`, `text` = the exact text that was checked (once the line's text
+differs, the check no longer applies) and `reason` = `plausible` or a summary; `config.flags` maps
+annotation ids to the doubtful characters, each `{at, found, suggest, p_found, p_suggest, rtd}`
+(`at`: grapheme index in that text; `p_found`/`p_suggest`: how likely the language model finds
+the transcribed and the suggested character there, hidden; `rtd`: its replaced-token score).
+Transcriptions confirmed on the transcription sheet carry
+`checks.transcription` with `source` = `checked on the transcription sheet` and `batch` = true.
+Instance masks (Mask tool, Mask tab, the last review pass, or the Hayai segmentation model) are
+saved as `masks/<label>-<role>-<hash>.png`, cropped to their pixels; roles are `ink` (text
+pixels), `area` (the whole shape of a balloon or panel), `occlusion` (what covers the text) and
+`text_region`. Masks from a model carry `provenance.fields.masks` = `proposed`, and the run that
+made them lists `config.masks_made`. `checks.masks` records that a person checked them
+(`confirmed`) or that none is needed (`not_applicable`).
 `provenance.fields` tracks each field group (`geometry`, `transcription`, `reading_order`,
 `metadata`): `proposed`, `accepted`, `corrected`, `manual`, `verified`,
 `changed_after_verification`.

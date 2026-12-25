@@ -5,11 +5,17 @@ manga**. It draws and checks text at every level (panels, balloons, text regions
 characters), records exact transcriptions, reading order, legibility and who verified what, and
 keeps everything in plain, Git-friendly JSON files.
 
-It runs fully offline. Optional AI models propose lines and readings (PP-OCRv6 manga), text
-blocks (AnimeText YOLO), characters with their own boxes in reading order (manga-ocr-charspot),
-panels, balloons, text and sound effects with their outlines (Koharu layout) and text pixel masks
-(Koharu text masks); every proposal stays a proposal until a person accepts it. Models run on
-the processor with ONNX Runtime, or on any graphics card with a Vulkan driver through ncnn.
+It runs fully offline. The intended way to work: **local models pre-annotate, you audit.** One
+click runs them in order: panels, balloons, text regions and sound effects with their masks
+(Hayai segmentation), lines, text and character boxes read from each text region
+(manga-ocr-charspot-base, fitted to the ink), a **second reading** of every line by an
+independent, less accurate model (PP-OCRv6 manga), and the reading order. You then audit, the
+least sure lines first:
+the **transcription sheet** shows every line of a page at once, picture beside text, with the
+lines both models read the same way already ticked and the ones they read differently flagged,
+so most of a page is confirmed in one look; Review Mode goes through the rest step by step.
+Every proposal stays a proposal until a person accepts it. Models run on the processor with
+ONNX Runtime, or on any graphics card with a Vulkan driver through ncnn.
 
 ![Review Mode](shots/review.png)
 
@@ -20,6 +26,14 @@ the processor with ONNX Runtime, or on any graphics card with a Vulkan driver th
   (handy to flatten slanted text); keyboard resizing (Shift/Ctrl/Alt + arrows in Review Mode).
 - **Hierarchy**: page → panel → container (balloon, caption, sign) → text region → line → word
   → character. Ctrl+G groups the selected labels into a new parent of the next coarser level.
+- **Fit to the text** (Ctrl+T, Edit → Fit to the text, or the green suggestion on the page):
+  grows a box over strokes it cuts off (a character clipped by a few pixels, a dakuten left
+  outside) or shrinks it to its strokes, keeping its angle. Each connected stroke that lies
+  mostly in the box belongs to it, small strokes right beside a character are added, and
+  balloon outlines, panel borders, furigana beside the line and the neighbours' strokes stay
+  out. **Fit every line and character box of this page** does them all in one undo step (boxes
+  a person approved are left alone); boxes the models propose are fitted as they arrive (a
+  pre-annotation step you can switch off).
 - **Character boxes**: proposed from the transcription and the line's shape (including
   perspective), sized cell by cell; monospaced lines get equal cells; two- or three-digit
   numbers in vertical Japanese share one cell, split side by side.
@@ -30,14 +44,58 @@ the processor with ONNX Runtime, or on any graphics card with a Vulkan driver th
 - **Quick answers first, details later**: legibility and confidence take a two-way answer
   (perfectly readable / not perfectly readable, certain / uncertain) that you refine later.
 - **Find** (Ctrl+F): combine any criteria (text, level, type, attribute, tag, state, problems,
-  legibility, uncertainty, origin…), then select, hide, review or edit the results in bulk.
+  legibility, uncertainty, origin, models differ, text check doubts, model sure below a score…),
+  then select, hide, review or edit the results in bulk.
   Ctrl+click pages in the page list for bulk page actions.
+- **Instance masks**: the **Mask tool** (W) paints one label's mask on the page: brush (B),
+  eraser (E), fill a letter or the inside of a balloon in one click (G), lasso (L) and box (M);
+  right-drag or Alt removes, [ ] change the brush size, 1–4 pick the kind of mask (text pixels,
+  shape area, what covers the text, text area). A floating bar shows the label, the tools and
+  **Masks are right, next** (Enter); N / Shift+N walk through the labels. The Mask tab lists the
+  page's labels by mask state (to check, no mask, done) and makes masks in bulk: **Find masks**
+  with Hayai segmentation (this page, the selection or every page, optionally adding labels for
+  what nobody drew yet), or text pixels from the picture for every text label. The last review
+  pass, Masks, uses the same tools.
 - **Focus**: H hides the selection (Shift+H shows it again); View → Highlight problems outlines
   labels with validation problems; F8 jumps to the next one.
-- **AI**: pre-annotate pages, read a region, read the selection again (Ctrl+Shift+R, with
-  PP-OCR or charspot); find text blocks; read text regions into lines and character boxes; find
-  the characters of selected lines (Ctrl+Shift+K); find panels, balloons, text and sound
-  effects; mark text pixels (View → Text mask). Every run records the exact model files with
+- **Pre-annotation** (AI pre-annotate button, Ctrl+R, or AI → Pre-annotate every page not done
+  yet): runs the local models in order, page by page, in the background — layout (Hayai; else
+  Koharu layout; else AnimeText), reading (charspot reads each text region's crop: its lines,
+  inferred from the character boxes and their reading order, their text and one box per
+  character with a score), a second reading by PP-OCR, then the reading order. PP-OCR, less
+  accurate, never writes the text: its reading is only compared and offered. The AI menu shows which model each step will use and lets you switch steps off. The
+  top bar shows the progress and a Stop button.
+- **Second readings**: each line is read by two independent models. Where they agree, a green
+  “reads the same” shows in Review Mode and on the sheet; where they differ, the other reading
+  is shown (and kept as an alternative) and is one click from replacing the text. Find has
+  “models agree / models differ”. Full- and half-width punctuation and spacing don't count as a
+  difference.
+- **Model confidence**: charspot gives every character a score. Characters it was unsure of
+  (below 70%) are marked in orange on the sheet and in Review Mode; a line starts ticked only
+  when both readers agree, the text check has no doubt and its least sure character is at least
+  85%. The sheet and Review Mode's transcription pass show the **least sure lines first** (the
+  readers differ, then text check doubts, then unsure characters, then by score), so the lines
+  most likely to be wrong are fixed first; Find has “model unsure” with a score slider. A
+  character a person retyped no longer counts as the model's.
+- **Text check** (optional; AI → Check the text of this page / every page, “Check the text” on
+  the sheet, or switch it on as the last pre-annotation step): a character-level language model
+  trained on manga and novel dialogue (muscgab/modernbert-large-japanese-manga-char) reads each
+  balloon's lines together and points out characters that look wrong in their sentence, such as
+  ソ read as ン, ゃ as や or ー as 一, with what it would put there. It never sees the picture
+  and changes nothing: doubted characters are marked in red on the sheet and in Review Mode with
+  a “Use …” button, a doubted line never starts ticked, and Find has “text check doubts”. It
+  only judges letters (not punctuation) and only Japanese lines; editing a line makes its check
+  out of date until the next check.
+- **Transcription sheet** (F7, Review → Transcription sheet…): every line of the page at once,
+  crop beside text (columns for vertical text). Lines both models agree on start ticked; untick
+  what is wrong, type a correction (that ticks it) or click the other reading, then **Confirm the
+  ticked transcriptions** in one step (recorded as checked on the sheet, one undo step). Filters:
+  to check, models differ, model unsure, text check doubts, models agree, all; least sure first
+  (or reading order). Click a crop to open the line on the page.
+- **AI, one model at a time** (AI → Run one model): text blocks, layout, text masks, Hayai masks,
+  reading regions into lines and characters, characters of selected lines (Ctrl+Shift+K); the AI
+  region tool (drag around text: it becomes a text region that charspot reads), read the
+  selection again (Ctrl+Shift+R). Every run records the exact model files with
   their SHA-256 and what ran them.
 - **Models window** (AI → Models…): installs the runtimes, chooses where each model runs
   (processor or graphics card), converts PyTorch-only models to ONNX and any model to ncnn.
@@ -92,12 +150,22 @@ Models are read from the Hugging Face cache (`~/.cache/huggingface/hub`, or
 
 ```sh
 pip install -U huggingface_hub
-hf download Kellenok/PP-OCRv6_manga            # lines + reading (v0.2 or newer)
+hf download Kellenok/PP-OCRv6_manga            # the second reader (v0.2 or newer)
 hf download deepghs/AnimeText_yolo             # text blocks
-hf download muscgab/manga-ocr-charspot-small   # characters with boxes (CC BY-NC-SA weights)
+hf download muscgab/manga-ocr-charspot-base model.onnx config.json vocab.json
+                                               # the main reader: lines, characters with boxes and scores (Apache-2.0)
+                                               # (add model_fast.onnx for the faster file)
 hf download mayocream/koharu-layout-highres    # panels, balloons, text, sound effects
 hf download mayocream/koharu-text-sam-ts-l     # text masks
+hf download JustANormalTinkerer/hayai-yolo26m-segmentation-better
+                                               # instance masks: panels, balloons, text, sound effects
+hf download muscgab/modernbert-large-japanese-manga-char model.safetensors config.json vocab.txt rtd_head.safetensors
+                                               # optional text check (850 MB, Apache-2.0)
 ```
+
+Or press **Download** next to a missing model in **AI → Models…** (or run
+`labeldesk --download <repo> [file…]`): files go into the same cache, each checked against the
+SHA-256 Hugging Face lists for it.
 
 Then open **AI → Models…**:
 
@@ -114,11 +182,22 @@ are tested in a separate process first and refused instead of stopping the app).
 
 | Model | Runs from | Graphics card |
 |---|---|---|
-| PP-OCRv6 manga | its ONNX files | — |
+| PP-OCRv6 manga (second reader) | its ONNX files | — |
 | AnimeText YOLO (n/s/m/l/x) | its ONNX files | convert to ncnn |
-| manga-ocr-charspot-small | its ONNX file | not possible (decoding inside the graph); about 20 ms per crop on a processor |
+| manga-ocr-charspot-base | `model.onnx` (177 MB), or `model_fast.onnx` (about 1.5× faster on processors without VNNI, slightly less accurate on hard text; choose in the Models window) | not possible (decoding inside the graph); well under a second per region on a processor |
 | Koharu layout | **Convert to ONNX** first | then convert to ncnn |
 | Koharu text masks | **Convert to ONNX** first | then convert to ncnn |
+| Hayai segmentation (YOLO26m) | its ONNX file (95 MB), about 3 s per page on a processor | convert to ncnn |
+| Text check (ModernBERT manga characters) | **Convert to ONNX** first (about 1.5 minutes, 1.8 GB); then 0.2–1.5 s per balloon on a processor | not needed (it reads text, not pictures) |
+
+Hayai segmentation looks at the whole page (letterboxed to 1024×1024) and returns every panel,
+balloon, text block and sound effect with its own pixel mask. Panels and balloons take the mask
+of the instance that best matches their box (role `area`); lines, words and regions take the text
+and sound-effect pixels inside their own outline (role `ink`). With "also add labels", what has
+no label yet is proposed as a panel, balloon, text region or sound effect, with its mask. All of
+it is a proposal, one undo step per page; masks a person drew, checked or declined are never
+replaced. Its licence: the model card says "other", and it was exported with Ultralytics
+(AGPL-3.0), so check both before using it commercially.
 
 The Koharu models ship as PyTorch weights only. **Convert to ONNX** needs Python 3.10+ once:
 LabelDesk makes a private environment in its data folder (PyTorch processor build and the
@@ -128,12 +207,22 @@ fraction of the memory. The layout model can be converted for 1920 px (its own s
 1152 or 960 px; smaller is faster and lighter but misses more small text. Each conversion
 writes `conversion.json` (sources with SHA-256, tools, outputs) next to its result.
 
+The text check model also ships as safetensors only. Its converter (`convert/export_modernbert.py`)
+writes the network out in plain PyTorch, so it needs only PyTorch, safetensors and onnx in the
+chosen Python environment (no `transformers`); when `transformers` is there it compares the two
+(they agree to within 0.00001), and it checks the ONNX file with ONNX Runtime when that is
+installed in the environment. The model card says its replaced-token head was not evaluated on
+its own, so LabelDesk uses it only to choose which characters to look at; the doubts come from
+hiding each of those characters and asking the model what belongs there.
+
 Data folder: `~/.local/share/labeldesk` (Linux), `%LOCALAPPDATA%\LabelDesk` (Windows),
 `~/Library/Application Support/LabelDesk` (macOS), or `$LABELDESK_DATA_DIR`.
 
 From the command line: `labeldesk --install onnxruntime|ncnn|pnnx`,
-`labeldesk --convert animetext|layout|textmask [onnx|ncnn]`,
-`labeldesk --try-model animetext|charspot|layout|textmask picture.png [onnx|ncnn-gpu|ncnn-cpu]`.
+`labeldesk --download <repo> [file…]`,
+`labeldesk --convert animetext|layout|textmask|hayai|textcheck [onnx|ncnn]`,
+`labeldesk --try-model animetext|charspot|layout|textmask|hayai picture.png [onnx|ncnn-gpu|ncnn-cpu]`,
+`labeldesk --check-text <line> [line…]` (the text check on the lines of one text).
 
 The PP-OCR version a project uses is pinned in its settings; newer cached versions are offered
 but never switched silently.
@@ -142,13 +231,17 @@ but never switched silently.
 
 1. **File → New project…** (or open the sample project from the welcome screen), then
    **Import…** pictures. Each picture becomes a page.
-2. Optionally **AI → Pre-annotate** pages.
-3. Draw and correct labels (V select, B box, Q quadrilateral, P polygon, 1–6 choose the level).
-4. Press **F6** for Review Mode: choose the passes and the pages, press Enter. Enter confirms a
+2. **AI pre-annotate** (this page) or **AI on all pages**: the local models propose everything
+   in the background while you work.
+3. Press **F7** for the transcription sheet: check the ticked lines against their pictures, fix
+   or untick the rest, confirm. Repeat page by page (◀ ▶ in the sheet). With the text check
+   model converted, press **Check the text** first: its doubts are marked in red.
+4. Draw and correct labels (V select, B box, Q quadrilateral, P polygon, 1–6 choose the level).
+5. Press **F6** for Review Mode: choose the passes and the pages, press Enter. Enter confirms a
    step and moves on, ↓/↑ skip and go back, PgDn jumps to the next pass, Esc leaves (and you
    resume later where you stopped).
-5. **Review → Track this project with Git** to commit each page when its review is complete.
-6. **File → Create dataset release…** to export a dataset.
+6. **Review → Track this project with Git** to commit each page when its review is complete.
+7. **File → Create dataset release…** to export a dataset.
 
 All shortcuts are listed (and can be changed) in **Help → Keyboard shortcuts**.
 
@@ -156,7 +249,7 @@ All shortcuts are listed (and can be changed) in **Help → Keyboard shortcuts**
 
 | Pass | What you do |
 |---|---|
-| Line boxes | Check every line box; Shift/Ctrl+arrows grow/shrink a side, Alt+arrows move, Ctrl+T tightens to the ink |
+| Line boxes | Check every line box; Shift/Ctrl+arrows grow/shrink a side, Alt+arrows move, Ctrl+T fits it to the ink (grow or shrink) |
 | Missing boxes | Draw lines that are still missing — now, or at the end of the page (new boxes then get the passes they missed) |
 | Re-read lines | Read all line boxes again with the AI model once their shapes are right |
 | Transcriptions | Check each reading side by side, against the model, or blind |
@@ -177,6 +270,19 @@ outside the reading order (configurable).
 
 Attributes are optional and configurable: handwritten, furigana, monospace, stylized, outlined,
 curved. Rotation and mirroring belong to the orientation, not to attributes.
+
+## Ruby (furigana) boxes
+
+Once every line box of a text region is drawn, **Find ruby beside the lines** (Annotation tab of
+the region, Edit menu for the whole page, or the Text regions review pass) looks at the ink left
+in the region outside the line boxes. Pieces that are small next to the lines' characters and sit
+right beside one line (to its side in vertical text, above or below in horizontal text) are
+grouped into runs. A piece between two lines goes to the line it is the usual ruby of (right of a
+vertical column, above a horizontal line) unless it is clearly nearer the other; two runs side by
+side in the same row are one ruby split between two lines and are merged. Ruby runs the way its
+line does: beside a vertical line a run must be a column, never a wide row, and its box is written
+vertically. Each run becomes a furigana box linked to its line (`furigana_of`), without a reading
+order, as a proposal to type, adjust and accept.
 
 ## Data format
 

@@ -947,3 +947,462 @@ fn ai_text_blocks_then_lines_and_characters_through_the_window() {
     h.app.undo(false);
     assert!(crate::assist::chars_of(h.app.cur().unwrap(), &id).is_empty());
 }
+
+#[test]
+fn masks_are_painted_undone_and_taken_from_the_picture() {
+    let mut h = H::new("masks");
+    let id = line_id(&h, "いらっしゃいませ");
+    h.app.selection = vec![id.clone()];
+    let tab = h.app.tab;
+    h.key(Key::W, Modifiers::NONE);
+    assert_eq!(h.app.tool, Tool::Mask, "W is the Mask tool");
+    assert_eq!(h.app.tab, Tab::Mask, "it brings the Mask tab");
+    assert_eq!(h.app.mask_target(), Some(id.clone()));
+    assert!(h.app.mask_painting());
+    let (lo, hi) = h.page().get(&id).unwrap().geometry.bounds();
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    h.drag(c, [c[0], c[1] + 30.0]);
+    let a = h.page().get(&id).unwrap().clone();
+    assert_eq!(a.masks.len(), 1, "one stroke makes the mask");
+    assert_eq!(a.masks[0].role, "ink");
+    assert_eq!(h.app.selection, vec![id.clone()], "painting does not change the selection");
+    assert_eq!(a.geometry.bounds(), (lo, hi), "nor move the label");
+    let root = h.app.store.as_ref().unwrap().root.clone();
+    assert!(root.join(&a.masks[0].path).exists(), "{}", a.masks[0].path);
+    // right-drag erases
+    let (pa, pb) = (h.s(c), h.s([c[0], c[1] + 30.0]));
+    h.frame(vec![Event::PointerMoved(pa)]);
+    h.frame(vec![Event::PointerButton { pos: pa, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+    for k in 1..=6 {
+        h.frame(vec![Event::PointerMoved(pa + (pb - pa) * (k as f32 / 6.0))]);
+    }
+    h.frame(vec![Event::PointerButton { pos: pb, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert!(h.page().get(&id).unwrap().masks.is_empty(), "erased everything: the mask is gone");
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.page().get(&id).unwrap().masks, a.masks, "one undo brings the stroke back");
+    // from the picture, then checked
+    h.app.mask_from_picture();
+    let m = h.page().get(&id).unwrap().masks[0].clone();
+    assert_ne!(m.sha256, a.masks[0].sha256);
+    h.app.mask_verdict(CheckState::Confirmed);
+    assert_eq!(h.page().get(&id).unwrap().checks["masks"].state, CheckState::Confirmed);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.tool, Tool::Select, "Esc leaves the Mask tool");
+    assert_eq!(h.app.tab, tab, "and goes back to the tab used before");
+    // the Masks pass visits this page's lines last
+    let cfg = h.app.cfg();
+    let wf = crate::assist::Workflow::default();
+    let steps = crate::assist::page_steps(h.page(), &cfg, &wf.order(), None, false, false);
+    assert_eq!(steps.last().map(|s| s.pass), Some(Pass::Masks));
+    assert!(steps.iter().any(|s| s.pass == Pass::Masks && s.annotation_id.as_deref() == Some(id.as_str())));
+    let mut old = crate::assist::Workflow { passes: Pass::ALL[..13].to_vec(), known: 13, ..Default::default() };
+    old.upgrade();
+    assert!(old.passes.contains(&Pass::Masks), "a saved workflow gets the new pass once");
+}
+
+#[test]
+fn mask_tool_fills_lassoes_walks_and_picks_labels() {
+    let mut h = H::new("masktool");
+    let id = line_id(&h, "いらっしゃいませ");
+    let (lo, hi) = h.page().get(&id).unwrap().geometry.bounds();
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    // with nothing selected, a click picks the label to mask
+    h.key(Key::W, Modifiers::NONE);
+    h.app.selection.clear();
+    h.frame(vec![]);
+    h.click(c);
+    assert!(h.app.selection.first().is_some(), "a click picked a label");
+    h.app.selection = vec![id.clone()];
+    h.frame(vec![]);
+    assert_eq!(h.app.masks.role, "ink", "text labels get the text-pixel kind");
+    // box tool: drag a rectangle over the label
+    h.key(Key::M, Modifiers::NONE);
+    assert_eq!(h.app.masks.sub, mask_edit::MaskTool::Rect);
+    h.drag([lo[0] + 2.0, lo[1] + 2.0], [hi[0] - 2.0, lo[1] + 40.0]);
+    let a = h.page().get(&id).unwrap().clone();
+    assert_eq!(a.masks.len(), 1, "the box filled a mask");
+    let boxed = a.masks[0].size;
+    assert!(boxed[0] as f64 >= (hi[0] - lo[0]) - 8.0 && boxed[1] >= 30, "{boxed:?}");
+    assert_eq!(h.app.selection, vec![id.clone()], "filling does not change the selection");
+    // lasso: right-drag around the top part removes it again
+    h.key(Key::L, Modifiers::NONE);
+    let pts = [[lo[0] - 3.0, lo[1] - 3.0], [hi[0] + 3.0, lo[1] - 3.0], [hi[0] + 3.0, lo[1] + 45.0], [lo[0] - 3.0, lo[1] + 45.0], [lo[0] - 3.0, lo[1]]];
+    let rb = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(h.s(pts[0]))]);
+    h.frame(vec![rb(h.s(pts[0]), true)]);
+    for w in pts.windows(2) {
+        for k in 1..=4 {
+            let p = [w[0][0] + (w[1][0] - w[0][0]) * k as f64 / 4.0, w[0][1] + (w[1][1] - w[0][1]) * k as f64 / 4.0];
+            h.frame(vec![Event::PointerMoved(h.s(p))]);
+        }
+    }
+    assert!(h.app.masks.path.len() > 4, "the lasso follows the pointer");
+    h.frame(vec![rb(h.s(pts[4]), false)]);
+    h.frame(vec![]);
+    assert!(h.app.masks.path.is_empty(), "the lasso was used up");
+    let after = h.page().get(&id).unwrap().masks.clone();
+    assert!(after.is_empty() || after[0].sha256 != a.masks[0].sha256, "the lasso changed the mask");
+    // fill: a click on a letter fills its stroke
+    h.key(Key::G, Modifiers::NONE);
+    assert_eq!(h.app.masks.sub, mask_edit::MaskTool::Fill);
+    h.app.op(|p, _, _, _| {
+        if let Some(a) = p.annotations.iter_mut().find(|a| a.level == Level::Line && a.text() == "いらっしゃいませ") {
+            a.masks.clear();
+        }
+    });
+    let img = h.app.page_image(&h.page().page_id.clone()).unwrap();
+    let ink = (lo[1] as u32..hi[1] as u32).flat_map(|y| (lo[0] as u32..hi[0] as u32).map(move |x| (x, y))).find(|&(x, y)| img.get_pixel(x, y)[0] < 80).expect("a dark letter pixel");
+    h.click([ink.0 as f64 + 0.5, ink.1 as f64 + 0.5]);
+    let filled = h.page().get(&id).unwrap().masks.clone();
+    assert_eq!(filled.len(), 1, "{:?}", h.app.message);
+    assert!(filled[0].size[0] < (hi[0] - lo[0]) as u32, "only one stroke, not the whole box: {:?}", filled[0].size);
+    // Enter: right, then the next label; N walks on
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.page().get(&id).unwrap().checks["masks"].state, CheckState::Confirmed);
+    assert_ne!(h.app.selection.first(), Some(&id), "went on to the next label");
+    let next = h.app.selection[0].clone();
+    h.key(Key::N, Modifiers::NONE);
+    assert_ne!(h.app.selection[0], next);
+    h.key(Key::N, Modifiers::SHIFT);
+    assert_eq!(h.app.selection[0], next, "Shift+N goes back");
+    // balloons and panels get the area kind
+    let balloon = h.page().annotations.iter().find(|a| a.level == Level::Container).unwrap().id.clone();
+    h.app.selection = vec![balloon];
+    h.frame(vec![]);
+    assert_eq!(h.app.masks.role, "area");
+    // dragging away from the label moves the view
+    let off = h.app.view.offset;
+    h.drag([5.0, 5.0], [60.0, 60.0]);
+    assert_ne!(h.app.view.offset, off, "the view moved");
+}
+
+/// A made-up Hayai answer: a filled rectangle mask of class `label` over `b` (page pixels).
+fn instance(label: &str, b: [u32; 4], fill: impl Fn(u32, u32) -> bool) -> crate::zoo::Instance {
+    let mask = image::GrayImage::from_fn(b[2] - b[0], b[3] - b[1], |x, y| image::Luma([if fill(b[0] + x, b[1] + y) { 255 } else { 0 }]));
+    crate::zoo::Instance { label: label.into(), score: 0.9, bbox: [b[0] as f64, b[1] as f64, b[2] as f64, b[3] as f64], origin: [b[0], b[1]], mask }
+}
+
+#[test]
+fn hayai_instances_become_label_masks_and_proposals() {
+    use super::model_masks::{Found, Target, apply};
+    let h = H::new("hayai");
+    let root = h.app.store.as_ref().unwrap().root.clone();
+    let cfg = h.app.cfg();
+    let mut page = h.page().clone();
+    let line = page.annotations.iter().find(|a| a.level == Level::Line && a.text() == "いらっしゃいませ").unwrap().clone();
+    let mid = { let (a, b) = line.geometry.bounds(); [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0] };
+    let balloon = page.annotations.iter().find(|a| a.level == Level::Container && a.geometry.contains(mid, 1.0)).cloned().expect("the line's balloon");
+    let (lo, hi) = line.geometry.bounds();
+    let (blo, bhi) = balloon.geometry.bounds();
+    // text pixels: every other column across a band wider than the line
+    let text = instance("text", [lo[0] as u32 - 20, lo[1] as u32, hi[0] as u32 + 20, hi[1] as u32], |x, _| x % 2 == 0);
+    let bubble = instance("bubble", [blo[0] as u32, blo[1] as u32, bhi[0] as u32, bhi[1] as u32], |_, _| true);
+    let stray = instance("panel", [5, 5, 30, 30], |_, _| true);
+    let model = crate::ocr::ModelRef { adapter: "zoo".into(), name: "hayai-test".into(), provider: "test".into(), repo: "test/hayai".into(), version: "1".into(), revision: "abc".into(), artifacts: Vec::new(), runtime: "test".into() };
+    let found = Found { sha256: "x".into(), options: Default::default(), instances: Arc::new(vec![text, bubble, stray]), model, config: Default::default() };
+    let n_before = page.annotations.len();
+    let out = apply(&mut page, &cfg, "you", "now", &root, &found, &Target::Page, false);
+    assert!(out.masks >= 2, "{} {:?} {:?}", out.masks, page.get(&line.id).map(|a| a.masks.clone()), (&balloon.id, balloon.level, balloon.geometry.bounds(), line.geometry.bounds()));
+    assert_eq!(page.annotations.len(), n_before, "nothing new without asking");
+    let l = page.get(&line.id).unwrap();
+    let m = l.masks.iter().find(|m| m.role == "ink").expect("the line has its text pixels");
+    assert!(m.offset[0] as f64 >= lo[0] - 1.0 && (m.offset[0] + m.size[0]) as f64 <= hi[0] + 1.0, "clipped to the line: {m:?}");
+    assert_eq!(l.provenance.fields.get("masks"), Some(&FieldState::Proposed));
+    let b = page.get(&balloon.id).unwrap();
+    assert!(b.masks.iter().any(|m| m.role == "area"), "the balloon has its area");
+    assert!(root.join(&m.path).exists());
+    assert_eq!(page.inference_runs.last().unwrap().config.get("masks_made"), Some(&serde_json::json!(out.masks)));
+    // a mask a person checked is kept
+    let checked = m.clone();
+    crate::assist::set_check(page.get_mut(&line.id).unwrap(), "masks", CheckState::Confirmed, "you", "now", "", false);
+    let found2 = Found { instances: Arc::new(vec![instance("text", [lo[0] as u32, lo[1] as u32, hi[0] as u32, hi[1] as u32], |_, _| true)]), ..found.clone() };
+    let out = apply(&mut page, &cfg, "you", "now", &root, &found2, &Target::Labels(vec![line.id.clone()]), false);
+    assert_eq!((out.masks, out.kept), (0, 1));
+    assert_eq!(page.get(&line.id).unwrap().masks[0], checked);
+    // asked to propose: the panel nobody drew is added, with its mask
+    let containers = page.annotations.iter().filter(|a| a.level == Level::Container).count();
+    let out = apply(&mut page, &cfg, "you", "now", &root, &found, &Target::Page, true);
+    assert_eq!(out.added, 2, "the stray panel, and the text block as a region (the sample has none there)");
+    assert_eq!(page.annotations.iter().filter(|a| a.level == Level::Container).count(), containers, "the balloon already had a label");
+    let region = page.annotations.iter().find(|a| a.level == Level::Region && a.provenance.origin == Origin::Ai).expect("the new region");
+    assert!(region.masks.iter().any(|m| m.role == "ink"), "with its text pixels");
+    let p = page.annotations.iter().find(|a| a.level == Level::Panel && a.geometry.bounds().0[0] < 10.0).expect("the new panel");
+    assert_eq!(p.provenance.origin, Origin::Ai);
+    assert!(p.masks.iter().any(|m| m.role == "area"));
+}
+
+/// Hayai itself on the sample page, when it and ONNX Runtime are on this computer.
+#[test]
+fn hayai_masks_the_sample_page() {
+    use super::model_masks::{Found, Target, apply};
+    let o = crate::zoo::Options::default();
+    if crate::runtime::locate(crate::runtime::Component::OnnxRuntime, None).is_none() || crate::zoo::locate(crate::zoo::ZooId::HayaiSeg, &o).is_err() {
+        eprintln!("Hayai or ONNX Runtime not here; skipping");
+        return;
+    }
+    let h = H::new("hayai-real");
+    let s = h.app.store.as_ref().unwrap();
+    let e = s.entry(&h.page().page_id).unwrap().clone();
+    let img = crate::util::open_image(&s.image_path(&e)).unwrap().to_rgba8();
+    let mut m = crate::zoo::HayaiSeg::load(&o).unwrap();
+    let inst = m.detect(&img).unwrap();
+    let count = |l: &str| inst.iter().filter(|i| i.label == l).count();
+    assert!(count("panel") >= 3 && count("bubble") >= 2 && count("text") >= 2, "{:?}", inst.iter().map(|i| (&i.label, i.score)).collect::<Vec<_>>());
+    let found = Found { sha256: e.sha256.clone(), options: o.clone(), instances: Arc::new(inst), model: m.model.clone(), config: m.config() };
+    let mut page = h.page().clone();
+    let out = apply(&mut page, &h.app.cfg(), "you", "now", &s.root, &found, &Target::Page, false);
+    assert!(out.masks >= 4, "{}", out.masks);
+    let line = page.annotations.iter().find(|a| a.level == Level::Line && a.text() == "いらっしゃいませ").unwrap();
+    let ink = line.masks.iter().find(|m| m.role == "ink").expect("the line's text pixels");
+    let (lo, hi) = line.geometry.bounds();
+    let px = image::open(s.root.join(&ink.path)).unwrap().to_luma8().pixels().filter(|p| p[0] > 0).count() as f64;
+    let share = px / ((hi[0] - lo[0]) * (hi[1] - lo[1]));
+    assert!(share > 0.05 && share < 0.6, "text pixels, not the whole box: {share:.2}");
+}
+
+/// Pre-annotation with every local model in one go, then a second reading to audit (skipped
+/// when the models or ONNX Runtime are not on this computer).
+#[test]
+fn pre_annotation_runs_the_local_models_in_order() {
+    let o = crate::zoo::Options::default();
+    let here = |z| crate::zoo::locate(z, &o).is_ok();
+    if crate::runtime::locate(crate::runtime::Component::OnnxRuntime, None).is_none() || !here(crate::zoo::ZooId::HayaiSeg) || !here(crate::zoo::ZooId::Charspot) || crate::ocr::find_candidates().is_empty() {
+        eprintln!("models or ONNX Runtime not here; skipping");
+        return;
+    }
+    let mut h = H::new("pipeline");
+    h.app.page = 0;
+    h.app.op(|p, _, _, _| p.annotations.clear());
+    let plan = h.app.pipeline_plan();
+    assert_eq!((plan.layout, plan.reader, plan.second), (Some(crate::zoo::ZooId::HayaiSeg), Some(Reader::Charspot), Some(Reader::PpOcr)));
+    let ctx = h.ctx.clone();
+    h.app.pre_annotate(&[0], &ctx);
+    assert!(h.app.pipeline.busy());
+    for _ in 0..2400 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        h.frame(vec![]);
+        if !h.app.pipeline.busy() {
+            break;
+        }
+    }
+    assert!(!h.app.pipeline.busy(), "finished: {:?}", h.app.message);
+    let page = h.page().clone();
+    let n = |l: Level| page.annotations.iter().filter(|a| a.level == l).count();
+    assert!(n(Level::Panel) >= 3 && n(Level::Container) >= 2 && n(Level::Region) >= 3, "layout: {} {} {}", n(Level::Panel), n(Level::Container), n(Level::Region));
+    let line = page.annotations.iter().find(|a| a.level == Level::Line && crate::assist::same_reading(a.text(), "いらっしゃいませ")).expect("charspot read the line");
+    assert!(crate::assist::chars_of(&page, &line.id).len() == 8, "with its characters");
+    assert!(page.annotations.iter().any(|a| a.masks.iter().any(|m| m.role == "area")), "balloons and panels got their masks");
+    let second = crate::assist::second_reading(&page, line).expect("PP-OCR read it a second time");
+    assert!(second.model.contains("PP-OCR"), "{second:?}");
+    let lines = page.annotations.iter().filter(|a| a.level == Level::Line && !a.text().is_empty()).count();
+    let read_twice = page.annotations.iter().filter(|a| a.level == Level::Line && crate::assist::second_reading(&page, a).is_some()).count();
+    assert_eq!(read_twice, lines, "every line was read twice");
+    assert!(page.annotations.iter().filter(|a| a.level == Level::Line).all(|a| a.reading_order.is_some()), "reading order suggested");
+    // charspot read the regions' crops into lines: the first balloon's two columns
+    for t in ["どうして", "ここに?"] {
+        assert!(page.annotations.iter().any(|a| a.level == Level::Line && crate::assist::same_reading(a.text(), t)), "line {t} from its region");
+    }
+    let read = page.inference_runs.iter().find(|r| r.predictions.iter().any(|p| p.level == Some(Level::Char))).expect("charspot's run");
+    assert_eq!(read.model.repo, "muscgab/manga-ocr-charspot-base");
+    assert!(read.config.contains_key("fitted_to_ink"), "its boxes were fitted to the ink");
+    assert!(crate::assist::sureness(&page, line).weakest.is_some(), "how sure the model was of each character is known");
+    // nothing is accepted for the person
+    assert!(page.annotations.iter().all(|a| a.checks.get("transcription").is_none()));
+}
+
+/// A second-reading run as PP-OCR would make it: `texts` per line id.
+fn second_run(texts: &[(String, &str)]) -> InferenceRun {
+    let model = crate::ocr::ModelRef { adapter: "ppocr".into(), name: "PP-OCRv6 manga".into(), provider: "test".into(), repo: "Kellenok/PP-OCRv6_manga".into(), version: "0.3".into(), revision: "abc".into(), artifacts: Vec::new(), runtime: "test".into() };
+    let mut config = std::collections::BTreeMap::new();
+    config.insert("task".to_string(), serde_json::Value::from(ai::SECOND_READING));
+    let predictions = texts.iter().enumerate().map(|(i, (id, t))| Prediction { index: i, annotation_id: Some(id.clone()), text: t.to_string(), recognition_score: Some(0.9), status: PredictionStatus::Alternative, ..Default::default() }).collect();
+    InferenceRun { id: util::new_id("run"), at: util::now(), by: "you".into(), model, config, scope: RunScope::Page, image_sha256: "x".into(), predictions }
+}
+
+#[test]
+fn second_readings_show_agreement_and_differences() {
+    assert!(crate::assist::same_reading("ここに？", "ここに?"), "full-width punctuation is the same reading");
+    assert!(crate::assist::same_reading("どうして\nここに", "どうして ここに"));
+    assert!(!crate::assist::same_reading("ここに", "ここで"));
+    let h = H::new("second");
+    let mut page = h.page().clone();
+    let a = line_id(&h, "いらっしゃいませ");
+    let lines: Vec<String> = page.annotations.iter().filter(|x| x.level == Level::Line && !x.text().is_empty() && x.id != a).map(|x| x.id.clone()).collect();
+    let b = lines[0].clone();
+    let cfg = h.app.cfg();
+    let res = ai::apply_run(&mut page, second_run(&[(a.clone(), "いらっしゃいませ"), (b.clone(), "ちがう")]), &cfg);
+    assert_eq!(res.alternatives, 1, "only the different reading becomes an alternative");
+    let sa = crate::assist::second_reading(&page, page.get(&a).unwrap()).unwrap();
+    assert!(sa.agrees && sa.model == "PP-OCRv6 manga");
+    let sb = crate::assist::second_reading(&page, page.get(&b).unwrap()).unwrap();
+    assert!(!sb.agrees && sb.text == "ちがう");
+    assert!(page.get(&b).unwrap().transcription.as_ref().unwrap().alternatives.iter().any(|x| x.text == "ちがう"));
+    assert_ne!(page.get(&b).unwrap().text(), "ちがう", "the line's own text is kept");
+    assert_eq!(page.inference_runs.last().unwrap().predictions[0].reason, "agrees");
+    // Find knows both
+    let none = std::collections::HashSet::new();
+    assert!(find::meets(&find::Crit::SecondReading(true), page.get(&a).unwrap(), &page, &cfg, &none));
+    assert!(find::meets(&find::Crit::SecondReading(false), page.get(&b).unwrap(), &page, &cfg, &none));
+    // a correction that matches the other reading turns it into agreement
+    page.get_mut(&b).unwrap().transcription.as_mut().unwrap().text = "ちがう".into();
+    assert!(crate::assist::second_reading(&page, page.get(&b).unwrap()).unwrap().agrees);
+}
+
+#[test]
+fn the_transcription_sheet_confirms_ticked_lines_together() {
+    let mut h = H::new("sheet");
+    let a = line_id(&h, "いらっしゃいませ");
+    let b = h.page().annotations.iter().find(|x| x.level == Level::Line && !x.text().is_empty() && x.id != a).unwrap().id.clone();
+    let cfg = h.app.cfg();
+    let run = second_run(&[(a.clone(), "いらっしゃいませ"), (b.clone(), "ちがう")]);
+    h.app.op(move |p, _, _, _| {
+        ai::apply_run(p, run, &cfg);
+    });
+    h.key(Key::F7, Modifiers::NONE);
+    assert!(h.app.sheet.open, "F7 opens the sheet");
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.sheet.ticked.contains(&a), "lines two models read the same way start ticked");
+    assert!(!h.app.sheet.ticked.contains(&b), "lines they read differently do not");
+    let rows = sheet::rows(h.page());
+    assert!(rows.iter().any(|r| r.id == a && r.vertical), "vertical lines are shown as columns");
+    let ticked: Vec<String> = h.app.sheet.ticked.iter().cloned().collect();
+    assert_eq!(h.app.sheet_confirm(&ticked), ticked.len());
+    let pa = h.page().get(&a).unwrap();
+    let c = &pa.checks["transcription"];
+    assert_eq!((c.state, c.batch, c.source.as_str()), (CheckState::Confirmed, true, "checked on the transcription sheet"));
+    assert!(h.page().get(&b).unwrap().checks.get("transcription").is_none());
+    // taking the other reading is a correction of that line only
+    h.app.sheet_set_text(&b, "ちがう");
+    assert_eq!(h.page().get(&b).unwrap().text(), "ちがう");
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_ne!(h.page().get(&b).unwrap().text(), "ちがう", "Ctrl+Z undoes it");
+}
+
+fn check_run(texts: &[(String, &str)], flags: serde_json::Value) -> InferenceRun {
+    let model = crate::ocr::ModelRef { adapter: "modernbert_large_japanese_manga_char".into(), name: "modernbert-large-japanese-manga-char".into(), provider: "test".into(), repo: "muscgab/modernbert-large-japanese-manga-char".into(), version: "rev 0c16e4fb".into(), revision: "abc".into(), artifacts: Vec::new(), runtime: "test".into() };
+    let mut config = std::collections::BTreeMap::new();
+    config.insert("task".to_string(), serde_json::Value::from(ai::TEXT_CHECK));
+    config.insert("flags".to_string(), flags);
+    let predictions = texts.iter().enumerate().map(|(i, (id, t))| Prediction { index: i, annotation_id: Some(id.clone()), text: t.to_string(), status: PredictionStatus::Proposed, label: Some(ai::TEXT_CHECK.into()), ..Default::default() }).collect();
+    InferenceRun { id: util::new_id("run"), at: util::now(), by: "you".into(), model, config, scope: RunScope::Page, image_sha256: "x".into(), predictions }
+}
+
+#[test]
+fn the_text_check_marks_doubts_without_changing_anything() {
+    let mut h = H::new("textcheck");
+    let a = line_id(&h, "いらっしゃいませ");
+    let b = h.page().annotations.iter().find(|x| x.level == Level::Line && !x.text().is_empty() && x.id != a).unwrap().id.clone();
+    let tb = h.page().get(&b).unwrap().text().to_string();
+    let first: String = tb.chars().next().unwrap().to_string();
+    // the texts of the page: each region's lines together, in reading order
+    let groups = h.app.text_check_groups(h.app.page, false);
+    assert!(groups.iter().flatten().any(|x| x.0 == a) && groups.iter().flatten().any(|x| x.0 == b));
+    assert_eq!(groups.iter().map(|g| g.len()).sum::<usize>(), h.page().annotations.iter().filter(|x| matches!(x.level, Level::Line | Level::Word) && !x.text().trim().is_empty()).count());
+    let cfg = h.app.cfg();
+    let before = h.page().clone();
+    let flags = serde_json::json!({ b.clone(): [{"at": 0, "found": first, "suggest": "ソ", "p_found": 0.0001, "p_suggest": 0.99, "rtd": 1.0}] });
+    let all: Vec<(String, String)> = groups.iter().flatten().map(|x| (x.0.clone(), x.1.clone())).collect();
+    let texts: Vec<(String, &str)> = all.iter().map(|(i, t)| (i.clone(), t.as_str())).collect();
+    let run = check_run(&texts, flags);
+    // both readers agree on both lines
+    let second = second_run(&[(a.clone(), "いらっしゃいませ"), (b.clone(), &tb)]);
+    h.app.op(move |p, _, _, _| {
+        ai::apply_run(p, second, &cfg);
+        ai::apply_run(p, run, &cfg);
+    });
+    for x in &before.annotations {
+        assert_eq!(h.page().get(&x.id).map(|y| y.text()), Some(x.text()), "the check changes no text");
+    }
+    let page = h.page().clone();
+    let ca = crate::assist::text_check(&page, page.get(&a).unwrap()).unwrap();
+    assert!(!ca.doubtful());
+    let cb = crate::assist::text_check(&page, page.get(&b).unwrap()).unwrap();
+    assert!(cb.doubtful() && cb.flags[0].suggest.as_deref() == Some("ソ"));
+    let want = format!("ソ{}", tb.chars().skip(1).collect::<String>());
+    assert_eq!(cb.suggested(&tb).as_deref(), Some(want.as_str()));
+    assert!(h.app.text_check_groups(h.app.page, true).is_empty(), "nothing left to check");
+    // Find
+    let none = std::collections::HashSet::new();
+    assert!(find::meets(&find::Crit::TextCheck(true), page.get(&b).unwrap(), &page, &h.app.cfg(), &none));
+    assert!(find::meets(&find::Crit::TextCheck(false), page.get(&a).unwrap(), &page, &h.app.cfg(), &none));
+    // the sheet: agreement alone ticks a line, a doubt keeps it unticked
+    h.key(Key::F7, Modifiers::NONE);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.sheet.ticked.contains(&a));
+    assert!(!h.app.sheet.ticked.contains(&b), "a line the text check doubts is not ticked even when the readers agree");
+    // taking the suggestion is a person's correction; the old check no longer applies
+    h.app.sheet_set_text(&b, &want);
+    assert!(crate::assist::text_check(h.page(), h.page().get(&b).unwrap()).is_none(), "an edit makes the check out of date");
+    assert_eq!(h.app.text_check_groups(h.app.page, true).iter().flatten().filter(|x| x.0 == b).count(), 1, "the changed text is checked again next time");
+    // optional: not part of pre-annotation unless switched on
+    assert!(!pipeline::Steps::default().check);
+}
+
+#[test]
+fn the_least_sure_lines_come_first() {
+    let mut h = H::new("sure");
+    let a = line_id(&h, "いらっしゃいませ");
+    let b = h.page().annotations.iter().find(|x| x.level == Level::Line && !x.text().is_empty() && x.id != a).unwrap().id.clone();
+    // charspot's characters for both lines, all sure but one of the first line
+    let (pid, page_text_a, page_text_b) = (h.page().page_id.clone(), h.page().get(&a).unwrap().text().to_string(), h.page().get(&b).unwrap().text().to_string());
+    let cfg = h.app.cfg();
+    let (a0, b0) = (a.clone(), b.clone());
+    h.app.op(move |p, _, _, _| {
+        let (a, b) = (a0, b0);
+        p.annotations.retain(|c| !(c.level == Level::Char && (c.parent.as_deref() == Some(a.as_str()) || c.parent.as_deref() == Some(b.as_str()))));
+        for (line, text, weak) in [(a.clone(), page_text_a.clone(), Some(3)), (b.clone(), page_text_b.clone(), None)] {
+            let (lo, hi) = p.get(&line).unwrap().geometry.bounds();
+            let gs: Vec<String> = { use unicode_segmentation::UnicodeSegmentation; text.graphemes(true).filter(|g| !g.trim().is_empty()).map(|g| g.to_string()).collect() };
+            let step = (hi[1] - lo[1]) / gs.len() as f64;
+            for (i, g) in gs.iter().enumerate() {
+                let mut c = Annotation::new(format!("{line}-c{i}"), Level::Char, &pid, Geometry::Box { x: lo[0], y: lo[1] + step * i as f64, w: hi[0] - lo[0], h: step, rotation_deg: 0.0 }, "ai", "now");
+                c.parent = Some(line.clone());
+                c.reading_order = Some(i as u32 + 1);
+                c.transcription = Some(Transcription { text: g.clone(), ..Default::default() });
+                c.provenance.origin = Origin::Ai;
+                c.provenance.ai = Some(AiOrigin { run_id: "r".into(), prediction: i, model: "manga-ocr-charspot-base".into(), model_version: "1.0.0".into(), model_revision: "x".into(), detection_score: Some(if weak == Some(i) { 0.41 } else { 0.97 }), recognition_score: None });
+                p.annotations.push(c);
+            }
+        }
+        // both readers agree on both lines
+        ai::apply_run(p, second_run(&[(a.clone(), &page_text_a), (b.clone(), &page_text_b)]), &cfg);
+    });
+    let a = line_id(&h, "いらっしゃいませ");
+    let page = h.page().clone();
+    let sa = crate::assist::sureness(&page, page.get(&a).unwrap());
+    assert_eq!(sa.weakest, Some(0.41));
+    assert_eq!(sa.weak, vec![(3, 0.41)], "the unsure character is known by its place in the text");
+    let sb = crate::assist::sureness(&page, page.get(&b).unwrap());
+    assert!(sb.weak.is_empty() && sb.weakest == Some(0.97));
+    assert!(crate::assist::doubt(&page, page.get(&a).unwrap()).0 > crate::assist::doubt(&page, page.get(&b).unwrap()).0);
+    // Review Mode: least sure first, or reading order
+    let cfg = h.app.cfg();
+    let first = crate::assist::pass_items(&page, &cfg, crate::assist::Pass::Transcription, None, false, true);
+    let pos = |v: &Vec<String>, id: &str| v.iter().position(|x| x == id).unwrap();
+    assert!(pos(&first, &a) < pos(&first, &b));
+    assert!(pos(&first, &a) == 0 || crate::assist::doubt(&page, page.get(&first[0]).unwrap()).0 >= crate::assist::doubt(&page, page.get(&a).unwrap()).0);
+    // Find
+    let none = std::collections::HashSet::new();
+    assert!(find::meets(&find::Crit::Unsure(crate::assist::WEAK_CHAR), page.get(&a).unwrap(), &page, &cfg, &none));
+    assert!(!find::meets(&find::Crit::Unsure(crate::assist::WEAK_CHAR), page.get(&b).unwrap(), &page, &cfg, &none));
+    // the sheet: agreement alone is not enough when the model was unsure
+    h.key(Key::F7, Modifiers::NONE);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.sheet.ticked.contains(&b));
+    assert!(!h.app.sheet.ticked.contains(&a), "a line with an unsure character does not start ticked");
+    // a character a person retyped no longer counts as the model's
+    let c3 = format!("{a}-c3");
+    h.app.op(move |p, _, _, _| {
+        let t = p.get_mut(&a).unwrap().transcription.as_mut().unwrap();
+        let mut gs: Vec<char> = t.text.chars().collect();
+        gs[3] = 'や';
+        t.text = gs.into_iter().collect();
+        let _ = c3;
+    });
+    let a = h.page().annotations.iter().find(|x| x.level == Level::Line && x.text().starts_with("いらっ")).unwrap().clone();
+    assert!(crate::assist::sureness(h.page(), &a).weak.is_empty());
+}

@@ -7,6 +7,7 @@ mod engine;
 mod ncnn;
 mod runtime;
 mod zoo;
+mod textcheck;
 mod assist;
 mod ctc_lm;
 #[cfg(test)]
@@ -18,6 +19,9 @@ mod docs;
 mod export;
 mod fonts;
 mod geom;
+mod hfget;
+mod ruby;
+mod masks;
 mod git;
 mod models;
 mod icons;
@@ -57,6 +61,23 @@ fn main() -> eframe::Result<()> {
                     }
                 }
             }
+            "--download" => {
+                // a model from Hugging Face into the local cache: --download <repo> [file...]
+                let repo = args.next().unwrap_or_default();
+                let files: Vec<String> = args.by_ref().collect();
+                let refs: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
+                let p = std::sync::Mutex::new(runtime::Progress::default());
+                match hfget::download(&repo, &refs, &p) {
+                    Ok(snap) => {
+                        println!("{repo} downloaded to {}", snap.display());
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--install" => {
                 let c = match args.next().as_deref() {
                     Some("onnxruntime") => runtime::Component::OnnxRuntime,
@@ -84,8 +105,10 @@ fn main() -> eframe::Result<()> {
                     Some("animetext") => zoo::ZooId::AnimeText,
                     Some("layout") => zoo::ZooId::KoharuLayout,
                     Some("textmask") => zoo::ZooId::KoharuTextMask,
+                    Some("hayai") => zoo::ZooId::HayaiSeg,
+                    Some("textcheck") => zoo::ZooId::ModernBertChar,
                     _ => {
-                        eprintln!("--convert animetext|layout|textmask [onnx|ncnn]");
+                        eprintln!("--convert animetext|layout|textmask|hayai|textcheck [onnx|ncnn]");
                         std::process::exit(2);
                     }
                 };
@@ -110,11 +133,17 @@ fn main() -> eframe::Result<()> {
                 let backend = args.next();
                 std::process::exit(try_model(&model, &image, backend.as_deref()));
             }
+            "--check-text" => {
+                // the remaining arguments are the lines of one text, in reading order
+                let lines: Vec<String> = args.by_ref().collect();
+                std::process::exit(check_text(&lines));
+            }
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "-h" | "--help" => {
                 println!(
                     "LabelDesk: comic OCR annotation.\n\nUsage: labeldesk [project-folder] [--screenshot out.png]\n       \
-                     labeldesk --try-model <animetext|charspot|layout|textmask> <picture> [onnx|ncnn-gpu|ncnn-cpu]\n\n\
+                     labeldesk --try-model <animetext|charspot|layout|textmask|hayai> <picture> [onnx|ncnn-gpu|ncnn-cpu]\n       \
+                     labeldesk --check-text <line> [line…]   (the text check on the lines of one text)\n\n\
                      A project folder holds project.json and one annotations/<page>.json per picture (see FORMAT.md inside)."
                 );
                 return Ok(());
@@ -140,6 +169,38 @@ fn main() -> eframe::Result<()> {
     eframe::run_native("LabelDesk", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, open)))))
 }
 
+/// `--check-text`: the text check on the lines of one text, printing the doubtful characters.
+fn check_text(lines: &[String]) -> i32 {
+    let o = app::Settings::load().models;
+    let t = std::time::Instant::now();
+    let mut m = match textcheck::TextChecker::load(&o) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    println!("{} · loaded in {:.1}s", m.model.runtime, t.elapsed().as_secs_f64());
+    let t = std::time::Instant::now();
+    let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    match m.check(&refs) {
+        Ok(res) => {
+            println!("checked in {:.2}s", t.elapsed().as_secs_f64());
+            for r in res {
+                println!("{}", r.text);
+                for f in &r.flags {
+                    println!("  at {}: “{}” p {:.4} rtd {:.3} → {:?} p {:.4}", f.at, f.found, f.p_found, f.rtd, f.suggest, f.p_suggest);
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 /// `--try-model`: run one model on a picture and print what it found (for checking a setup).
 fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32 {
     let mut o = app::Settings::load().models;
@@ -148,8 +209,9 @@ fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32
         "charspot" => zoo::ZooId::Charspot,
         "layout" => zoo::ZooId::KoharuLayout,
         "textmask" => zoo::ZooId::KoharuTextMask,
+        "hayai" => zoo::ZooId::HayaiSeg,
         _ => {
-            eprintln!("unknown model {model}");
+            eprintln!("unknown model {model} (the text check: --check-text)");
             return 2;
         }
     };
@@ -197,6 +259,34 @@ fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32
             let _ = mk.save(&out);
             Ok((m.model.runtime.clone(), vec![format!("{n} text pixels; mask saved to {}", out.display())]))
         }
+        zoo::ZooId::HayaiSeg => {
+            let mut m = zoo::HayaiSeg::load(&o)?;
+            let found = m.detect(&img)?;
+            // the masks of everything found, coloured by class, beside the picture
+            let mut over = img.clone();
+            for f in &found {
+                let c = match f.label.as_str() {
+                    "text" => [236, 64, 160],
+                    "onomatopoeia" => [255, 152, 0],
+                    "bubble" => [0, 188, 212],
+                    _ => [120, 200, 80],
+                };
+                for (x, y, p) in f.mask.enumerate_pixels() {
+                    if p[0] > 0 {
+                        let q = over.get_pixel_mut(f.origin[0] + x, f.origin[1] + y);
+                        for k in 0..3 {
+                            q[k] = ((q[k] as u16 + c[k] as u16) / 2) as u8;
+                        }
+                    }
+                }
+            }
+            let out = image.with_extension("hayai.png");
+            let _ = over.save(&out);
+            let mut lines: Vec<String> = found.iter().map(|f| format!("{} {:.3} {:?} {} mask px", f.label, f.score, f.bbox, f.mask.pixels().filter(|p| p[0] > 0).count())).collect();
+            lines.push(format!("masks drawn on {}", out.display()));
+            Ok((m.model.runtime.clone(), lines))
+        }
+        zoo::ZooId::ModernBertChar => Err("the text check reads text, not pictures: use --check-text <line>…".into()),
     })();
     match r {
         Ok((rt, lines)) => {

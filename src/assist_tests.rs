@@ -243,20 +243,21 @@ fn queues_metrics_and_sessions() {
     assert_eq!(q, 8);
     // the review workflow visits lines in reading order, pass by pass
     let wf = assist::Workflow::default();
-    let steps = assist::page_steps(&s.pages[0], &cfg, &wf.order(), None, false);
+    let steps = assist::page_steps(&s.pages[0], &cfg, &wf.order(), None, false, false);
     let first: Vec<&str> = steps.iter().filter(|i| i.pass == assist::Pass::LineBoxes).filter_map(|i| s.pages[0].get(i.annotation_id.as_ref().unwrap())).map(|a| a.text()).collect();
     assert_eq!(first.first(), Some(&"その夜"), "reading order: the caption in panel 1 comes first: {first:?}");
     let passes: Vec<assist::Pass> = steps.iter().map(|i| i.pass).collect();
     assert!(passes.windows(2).all(|w| w[0] <= w[1]), "passes run one after the other");
-    assert_eq!(passes.last(), Some(&assist::Pass::ReadingOrder), "reading order is last");
+    assert_eq!(passes.last(), Some(&assist::Pass::ReadingOrder), "reading order is last (masks come after it only on pages with masks)");
     assert!(steps.iter().any(|i| i.pass == assist::Pass::MissingBoxes && i.annotation_id.is_none()), "page steps have no label");
     // missing boxes at the end move before the reading order
     let late = assist::Workflow { missing_at_end: true, ..Default::default() };
     let o = late.order();
-    assert_eq!(o[o.len() - 2], assist::Pass::MissingBoxes);
+    let k = o.iter().position(|p| *p == assist::Pass::ReadingOrder).unwrap();
+    assert_eq!(o[k - 1], assist::Pass::MissingBoxes);
     // a search filter keeps only those labels and leaves out page steps
     let only: BTreeSet<String> = [id.clone()].into_iter().collect();
-    let f = assist::page_steps(&s.pages[0], &cfg, &wf.order(), Some(&only), false);
+    let f = assist::page_steps(&s.pages[0], &cfg, &wf.order(), Some(&only), false, false);
     assert!(!f.is_empty() && f.iter().all(|i| i.annotation_id.as_deref() == Some(id.as_str())));
     let missing = s.pages.iter().any(|p| p.get(&id).is_some_and(|a| assist::matches_kind(QueueKind::MissingFields, a, p, &cfg)));
     assert!(missing);
@@ -382,4 +383,62 @@ fn coarse_answers_need_refining() {
     let n = assist::needs(&a, &s.pages[0], &cfg);
     assert!(n.iter().any(|x| x.field == "recognizability" && x.message.contains("not perfectly")));
     assert!(n.iter().any(|x| x.field == "confidence"));
+}
+
+/// A white page with black strokes (filled rectangles) for the box-fitting tests.
+fn strokes(rects: &[[u32; 4]]) -> image::RgbaImage {
+    let mut img = image::RgbaImage::from_pixel(200, 220, image::Rgba([255, 255, 255, 255]));
+    for r in rects {
+        for y in r[1]..r[3] {
+            for x in r[0]..r[2] {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+    }
+    img
+}
+
+fn bx(x: f64, y: f64, w: f64, h: f64) -> Geometry {
+    Geometry::Box { x, y, w, h, rotation_deg: 0.0 }
+}
+
+#[test]
+fn fitting_grows_a_clipped_box_and_shrinks_a_loose_one() {
+    // a character (two strokes) with a dakuten beside it, the next character just below, and a
+    // balloon outline running down the left
+    let img = strokes(&[[40, 40, 70, 46], [52, 40, 58, 72], [73, 36, 76, 42], [40, 76, 70, 108], [20, 0, 22, 220]]);
+    let fit = |g: Geometry, others: &[Geometry]| {
+        let a = Annotation::new("c".into(), Level::Char, "p", g, "t", "now");
+        assist::fit_to_ink(&img, &a, others, None, 1.0, 1.0).map(|g| g.bounds())
+    };
+    let next = vec![bx(40.0, 76.0, 30.0, 32.0)];
+    // clipped by several pixels on every side: grows over the strokes and the dakuten
+    let (lo, hi) = fit(bx(45.0, 44.0, 20.0, 24.0), &next).expect("a clipped box grows");
+    assert!((lo[0] - 39.0).abs() <= 1.5 && (lo[1] - 35.0).abs() <= 1.5, "{lo:?}");
+    assert!((hi[0] - 77.0).abs() <= 1.5 && (hi[1] - 73.0).abs() <= 1.5, "{hi:?}");
+    // the next character and the outline stay out
+    assert!(hi[1] < 76.0 && lo[0] > 22.0);
+    // a loose box (taking in a bit of the outline) shrinks to the same strokes
+    let (lo2, hi2) = fit(bx(18.0, 30.0, 64.0, 44.0), &next).expect("a loose box shrinks");
+    assert!((lo2[0] - lo[0]).abs() <= 1.5 && (hi2[0] - hi[0]).abs() <= 1.5 && (lo2[1] - lo[1]).abs() <= 1.5 && (hi2[1] - hi[1]).abs() <= 1.5, "{lo2:?} {hi2:?}");
+    // a box that already fits is left alone
+    assert!(fit(bx(lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]), &next).is_none());
+    // a blank area has nothing to fit
+    assert!(fit(bx(120.0, 120.0, 30.0, 30.0), &[]).is_none());
+}
+
+#[test]
+fn fitting_a_character_leaves_furigana_beside_its_line() {
+    // a character in a vertical line, its furigana just right of the line, clipped on the left
+    let img = strokes(&[[40, 40, 70, 46], [52, 40, 58, 72], [72, 44, 76, 50], [72, 56, 76, 62]]);
+    let mut c = Annotation::new("c".into(), Level::Char, "p", bx(44.0, 42.0, 24.0, 28.0), "t", "now");
+    c.parent = Some("l".into());
+    let line = bx(38.0, 30.0, 33.0, 160.0);
+    let (lo, hi) = assist::fit_to_ink(&img, &c, &[], Some(&line), 1.0, 1.0).expect("it grows to the left").bounds();
+    assert!((lo[0] - 39.0).abs() <= 1.5, "{lo:?}");
+    assert!(hi[0] < 72.0, "the furigana stays out: {hi:?}");
+    // a line is fitted to the strokes inside it only
+    let l = Annotation::new("l".into(), Level::Line, "p", bx(42.0, 38.0, 26.0, 36.0), "t", "now");
+    let (_, lhi) = assist::fit_to_ink(&img, &l, &[], None, 2.0, 1.0).expect("the line grows").bounds();
+    assert!(lhi[0] < 72.0, "{lhi:?}");
 }

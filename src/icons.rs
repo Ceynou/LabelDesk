@@ -29,6 +29,10 @@ pub enum Icon {
     Merge,
     Undo,
     Redo,
+    Brush,
+    Eraser,
+    Fill,
+    Lasso,
 }
 
 pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
@@ -177,6 +181,33 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
         }
         Icon::Check => {
             p.add(egui::Shape::line(vec![at(0.2, 0.52), at(0.42, 0.74), at(0.8, 0.28)], Stroke::new(2.2, c)));
+        }
+        Icon::Brush => {
+            // a round brush: handle, ferrule and a painted tip
+            p.line_segment([at(0.82, 0.18), at(0.5, 0.5)], Stroke::new(2.2, c));
+            p.line_segment([at(0.52, 0.48), at(0.42, 0.58)], Stroke::new(3.6, c));
+            p.add(egui::Shape::convex_polygon(vec![at(0.42, 0.52), at(0.48, 0.58), at(0.36, 0.78), at(0.18, 0.84), at(0.24, 0.66)], c, Stroke::NONE));
+        }
+        Icon::Eraser => {
+            let body = vec![at(0.18, 0.62), at(0.5, 0.3), at(0.82, 0.6), at(0.52, 0.86)];
+            p.add(egui::Shape::closed_line(body, s));
+            p.add(egui::Shape::convex_polygon(vec![at(0.5, 0.3), at(0.82, 0.6), at(0.66, 0.74), at(0.34, 0.44)], c, Stroke::NONE));
+            p.line_segment([at(0.52, 0.86), at(0.86, 0.86)], Stroke::new(1.0, c.gamma_multiply(0.6)));
+        }
+        Icon::Fill => {
+            // a tipped bucket with a drop
+            p.add(egui::Shape::closed_line(vec![at(0.2, 0.45), at(0.48, 0.18), at(0.76, 0.46), at(0.48, 0.74)], s));
+            p.add(egui::Shape::convex_polygon(vec![at(0.2, 0.45), at(0.76, 0.46), at(0.48, 0.74)], c, Stroke::NONE));
+            p.circle_filled(at(0.8, 0.72), r.width() * 0.08, c);
+        }
+        Icon::Lasso => {
+            let mut loop_ = Vec::new();
+            for i in 0..=20 {
+                let a = std::f32::consts::TAU * i as f32 / 20.0;
+                loop_.push(at(0.52 + 0.3 * a.cos(), 0.4 + 0.2 * a.sin()));
+            }
+            p.add(egui::Shape::line(loop_, s));
+            p.add(egui::Shape::line(vec![at(0.3, 0.54), at(0.26, 0.72), at(0.36, 0.86)], s));
         }
         Icon::Undo | Icon::Redo => {
             let flip = icon == Icon::Redo;

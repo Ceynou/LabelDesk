@@ -25,6 +25,11 @@ mod panels;
 mod review_mode;
 mod review_cards;
 mod find;
+mod mask_edit;
+mod model_masks;
+mod pipeline;
+mod sheet;
+mod ruby_ui;
 pub mod models_window;
 #[cfg(test)]
 mod tests;
@@ -64,6 +69,8 @@ pub enum Tool {
     Order,
     Link,
     AiRegion,
+    /// Paint instance masks on the selected label.
+    Mask,
 }
 
 /// Which name tags are drawn on the page.
@@ -90,6 +97,7 @@ pub enum Tab {
     Text,
     Review,
     Flatten,
+    Mask,
     Page,
 }
 
@@ -103,7 +111,7 @@ pub enum PageFilter {
 }
 
 /// Actions that can have a keyboard shortcut.
-pub const ACTIONS: [(&str, &str, &str); 46] = [
+pub const ACTIONS: [(&str, &str, &str); 48] = [
     ("review_mode", "Enter or leave Review Mode", "F6"),
     ("review_approve", "Review: approve and next", "Enter"),
     ("review_next", "Review: next annotation", "ArrowDown"),
@@ -117,7 +125,7 @@ pub const ACTIONS: [(&str, &str, &str); 46] = [
     ("review_chars", "Review: propose / accept character boxes", "C"),
     ("review_geometry", "Review: edit the shape", "G"),
     ("review_meta", "Review: all fields", "M"),
-    ("tighten", "Tighten the selected shape to its text", "Ctrl+T"),
+    ("tighten", "Fit the selected shape to its text (grow or shrink)", "Ctrl+T"),
     ("propose_chars", "Propose / accept character boxes", "C"),
     ("make_regions", "Group nearby lines into a text region", "Ctrl+G"),
     ("tool_select", "Select tool", "V"),
@@ -128,6 +136,7 @@ pub const ACTIONS: [(&str, &str, &str); 46] = [
     ("tool_order", "Reading order tool", "O"),
     ("tool_link", "Link to parent tool", "K"),
     ("tool_ai_region", "AI on a region tool", "R"),
+    ("tool_mask", "Mask tool (paint instance masks)", "W"),
     ("next_page", "Next page", "D"),
     ("prev_page", "Previous page", "A"),
     ("next_work", "Next item needing work", "N"),
@@ -138,7 +147,7 @@ pub const ACTIONS: [(&str, &str, &str); 46] = [
     ("reject_ai", "Reject AI proposal", "X"),
     ("submit", "Submit for review", "Ctrl+Enter"),
     ("approve", "Approve all aspects", "Ctrl+Shift+Enter"),
-    ("ai_page", "Run AI on page", "Ctrl+R"),
+    ("ai_page", "Pre-annotate this page with the local models", "Ctrl+R"),
     ("fit", "Fit page", "F"),
     ("save", "Save", "Ctrl+S"),
     ("undo", "Undo", "Ctrl+Z"),
@@ -150,6 +159,7 @@ pub const ACTIONS: [(&str, &str, &str); 46] = [
     ("show_hidden", "Show hidden labels again", "Shift+H"),
     ("next_problem", "Next label with a problem", "F8"),
     ("find", "Find labels", "Ctrl+F"),
+    ("sheet", "Transcription sheet: audit every line of the page at once", "F7"),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -173,6 +183,9 @@ pub struct Settings {
     /// Model variants, where each model runs, and runtime locations on this computer.
     #[serde(default)]
     pub models: crate::zoo::Options,
+    /// The steps of pre-annotation with the local models.
+    #[serde(default)]
+    pub pipeline: pipeline::Steps,
 }
 
 /// "3 panels, 5 balloons and 12 text regions": what a run added, by level.
@@ -212,7 +225,7 @@ fn default_autosave() -> u32 {
 impl Default for Settings {
     fn default() -> Self {
         let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "annotator".into());
-        Settings { user: util::slug(&user), recent: Vec::new(), autosave_secs: 20, shortcuts: BTreeMap::new(), review_fullscreen: true, workflow: Default::default(), git_commit_reviewed: true, models: Default::default() }
+        Settings { user: util::slug(&user), recent: Vec::new(), autosave_secs: 20, shortcuts: BTreeMap::new(), review_fullscreen: true, workflow: Default::default(), git_commit_reviewed: true, models: Default::default(), pipeline: Default::default() }
     }
 }
 
@@ -222,7 +235,9 @@ impl Settings {
         Some(home.join("labeldesk").join("settings.json"))
     }
     pub fn load() -> Self {
-        Self::path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut s: Settings = Self::path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        s.workflow.upgrade();
+        s
     }
     pub fn save(&self) {
         if cfg!(test) {
@@ -365,6 +380,11 @@ pub struct App {
     /// Text masks of pages (from Koharu text masks), loaded on demand; shown over the page.
     pub text_masks: HashMap<String, Arc<image::GrayImage>>,
     pub show_text_mask: bool,
+    /// Instance mask editing (Mask tab and the Masks review pass).
+    pub masks: mask_edit::MaskUi,
+    pub model_masks: model_masks::ModelMasks,
+    pub pipeline: pipeline::Pipeline,
+    pub sheet: sheet::SheetUi,
     pub message: Option<(String, f64, bool)>,
     pub dialogs: Dialogs,
     pub issues: Vec<Issue>,
@@ -411,6 +431,12 @@ impl App {
             app.screenshot_state();
             if std::env::var_os("LABELDESK_SHOT_MODELS").is_some() {
                 app.models_ui.open = true;
+            }
+            if std::env::var_os("LABELDESK_SHOT_MASKS").is_some() {
+                app.shot_masks(&cc.egui_ctx);
+            }
+            if std::env::var_os("LABELDESK_SHOT_SHEET").is_some() {
+                app.shot_sheet();
             }
             return app;
         }
@@ -483,6 +509,10 @@ impl App {
             models_ui: Default::default(),
             text_masks: HashMap::new(),
             show_text_mask: false,
+            masks: Default::default(),
+            model_masks: Default::default(),
+            pipeline: Default::default(),
+            sheet: Default::default(),
             message: None,
             dialogs: Dialogs::default(),
             issues: Vec::new(),
@@ -894,11 +924,15 @@ impl App {
                     self.model = ModelStatus::Ready(m);
                 }
                 ai::Event::ZooReady(id, m) => {
+                    self.models_ui.failed.remove(&id);
                     self.models_ui.loaded.insert(id, m);
                 }
                 ai::Event::Failed { page_id, error } => {
-                    if matches!(self.model, ModelStatus::Unknown) && !error.contains("convert") && !error.contains("charspot") && !error.contains("AnimeText") && !error.contains("Koharu") {
+                    if matches!(self.model, ModelStatus::Unknown) && !error.contains("convert") && !error.contains("charspot") && !error.contains("AnimeText") && !error.contains("Koharu") && !error.starts_with(crate::zoo::ZooId::ModernBertChar.name()) {
                         self.model = ModelStatus::Missing(error.clone());
+                    }
+                    if let Some(id) = crate::zoo::ZooId::ALL.into_iter().find(|z| error.starts_with(z.name())) {
+                        self.models_ui.failed.insert(id, error.clone());
                     }
                     self.error(format!("AI on {page_id}: {error}"));
                 }
@@ -908,10 +942,14 @@ impl App {
                         self.commit();
                     }
                     let cfg = self.cfg();
+                    // boxes the model drew are fitted to the ink as they arrive
+                    let fit_img = if self.settings.pipeline.fit && run.predictions.iter().any(|p| matches!(p.level, Some(Level::Char) | Some(Level::Line))) { self.page_image(&page_id) } else { None };
                     let Some(s) = self.store.as_mut() else { continue };
                     let Some(i) = s.index_of(&page_id) else { continue };
                     let before = s.pages[i].clone();
                     let single = matches!(run.scope, RunScope::Annotation { .. }) && run.predictions.iter().all(|p| p.level.is_none());
+                    let checked = run.config.get("task").and_then(|t| t.as_str()) == Some(ai::TEXT_CHECK);
+                    let doubts = (run.predictions.iter().filter(|p| p.reason != "plausible").count(), run.config.get("flags").and_then(|f| f.as_object()).map(|f| f.values().filter_map(|v| v.as_array()).map(|v| v.len()).sum::<usize>()).unwrap_or(0));
                     let what = run.model.name.clone();
                     let mut run = run;
                     let mut ink = 0usize;
@@ -933,8 +971,15 @@ impl App {
                         self.show_text_mask = true;
                     }
                     let res = ai::apply_run(&mut s.pages[i], run, &cfg);
+                    if let Some(img) = &fit_img {
+                        let added: Vec<String> = s.pages[i].inference_runs.last().map(|r| r.predictions.iter().filter(|p| p.status == PredictionStatus::Proposed && matches!(p.level, Some(Level::Char) | Some(Level::Line))).filter_map(|p| p.annotation_id.clone()).collect()).unwrap_or_default();
+                        let n = crate::assist::fit_labels(&mut s.pages[i], img, &added);
+                        if let Some(r) = s.pages[i].inference_runs.last_mut() {
+                            r.config.insert("fitted_to_ink".into(), serde_json::json!({"boxes": n, "how": "grown or shrunk to the connected strokes they hold (characters: 1 px margin, lines: 2 px)"}));
+                        }
+                    }
                     let kinds = s.pages[i].inference_runs.last().map(run_summary).unwrap_or_default();
-                    if cfg.reading.auto_suggest && !single {
+                    if cfg.reading.auto_suggest && !single && !checked {
                         let dir = crate::assist::page_direction(s.entry(&page_id).map(|e| &e.source), &cfg);
                         crate::assist::apply_order(&mut s.pages[i], &cfg, dir);
                     }
@@ -944,7 +989,13 @@ impl App {
                     if cur.as_deref() == Some(page_id.as_str()) {
                         self.rebaseline();
                     }
-                    let msg = if single {
+                    let msg = if checked {
+                        if doubts.1 == 0 {
+                            format!("Text check of {page_id}: every line looks plausible")
+                        } else {
+                            format!("Text check of {page_id}: {} doubtful character(s) in {} line(s); the transcription sheet (F7) shows them", doubts.1, doubts.0)
+                        }
+                    } else if single {
                         format!("{what} read the selection again: see Transcription (filled if empty, otherwise added as an alternative)")
                     } else if mask.is_some() {
                         format!("{what} marked the text pixels of {page_id}; {ink} label(s) got an ink mask (View → Text mask shows it)")
@@ -958,12 +1009,17 @@ impl App {
     }
 
     pub fn ai_job(&mut self, page_idx: usize, kind: ai::JobKind) {
+        let reader = self.cfg().model.reader;
+        self.ai_job_with(page_idx, kind, reader);
+    }
+
+    /// Queue a job for the AI worker, reading with `reader` where the job reads text.
+    pub fn ai_job_with(&mut self, page_idx: usize, kind: ai::JobKind, reader: Reader) {
         if !self.cfg().model.enabled {
             self.error("AI is switched off for this project (Project settings → Model).");
             return;
         }
         let user = self.user();
-        let reader = self.cfg().model.reader;
         let zoo = self.settings.models.clone();
         let Some(s) = &self.store else { return };
         let Some(p) = s.pages.get(page_idx) else { return };
@@ -1040,15 +1096,6 @@ impl App {
             self.ai_job(page, ai::JobKind::Characters { annotation_id: a.id.clone(), quad, target_size: size, rectified: !axis });
         }
         self.flash(format!("Finding the characters of {} line(s) with charspot", lines.len()), ctx);
-    }
-
-    pub fn ai_all_pages(&mut self, ctx: &egui::Context) {
-        let n = self.pages().len();
-        let todo: Vec<usize> = (0..n).filter(|&i| self.pages()[i].inference_runs.iter().all(|r| !matches!(r.scope, RunScope::Page))).collect();
-        for i in &todo {
-            self.ai_job(*i, ai::JobKind::Page);
-        }
-        self.flash(format!("Pre-annotating {} page(s) in the background; keep working meanwhile", todo.len()), ctx);
     }
 
     pub fn reread_selected(&mut self) {
@@ -1409,6 +1456,10 @@ impl App {
         if self.shortcut(ctx, "tighten") {
             self.tighten_selection(ctx);
         }
+        self.mask_keys(ctx);
+        if self.shortcut(ctx, "sheet") {
+            self.sheet.open = !self.sheet.open;
+        }
         if self.shortcut(ctx, "find") {
             self.find.open = !self.find.open;
             if self.find.open && self.find.conds.is_empty() {
@@ -1457,7 +1508,7 @@ impl App {
         }
         if self.shortcut(ctx, "ai_page") {
             let p = self.page;
-            self.ai_job(p, ai::JobKind::Page);
+            self.pre_annotate(&[p], ctx);
         }
         if self.shortcut(ctx, "inspected") {
             self.mark_inspected(true, false);
@@ -1471,6 +1522,7 @@ impl App {
             ("tool_order", Tool::Order),
             ("tool_link", Tool::Link),
             ("tool_ai_region", Tool::AiRegion),
+            ("tool_mask", Tool::Mask),
         ];
         for (name, t) in tools {
             if self.shortcut(ctx, name) {
@@ -1540,6 +1592,18 @@ impl App {
     pub fn set_tool(&mut self, t: Tool) {
         if self.tool != t {
             self.finish_draft();
+            // the Mask tool brings its tab; leaving it goes back to the tab used before
+            if t == Tool::Mask {
+                if self.tab != Tab::Mask {
+                    self.masks.prev_tab = Some(self.tab);
+                }
+                self.tab = Tab::Mask;
+            } else if self.tool == Tool::Mask {
+                self.masks.path.clear();
+                if let Some(prev) = self.masks.prev_tab.take().filter(|_| self.tab == Tab::Mask) {
+                    self.tab = prev;
+                }
+            }
             self.tool = t;
             self.order_parent = None;
             self.order_next = 1;
@@ -1571,6 +1635,8 @@ impl App {
         let ctx = ui.ctx().clone();
         self.frame_no += 1;
         self.poll_ai(&ctx);
+        self.poll_model_masks(&ctx);
+        self.pipeline_tick(&ctx);
         self.keys(&ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.screenshot.is_none() {

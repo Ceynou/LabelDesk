@@ -400,7 +400,7 @@ pub struct Orientation {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MaskRef {
-    /// `text_region`, `ink` or `occlusion`.
+    /// `ink`, `area`, `occlusion` or `text_region`.
     pub role: String,
     /// PNG relative to the project folder; non-zero pixels are inside.
     pub path: String,
@@ -1236,8 +1236,9 @@ pub struct ModelSettings {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Reader {
-    #[default]
     PpOcr,
+    /// The main reader; PP-OCR reads a second time for the audit.
+    #[default]
     Charspot,
 }
 
@@ -1251,12 +1252,12 @@ impl Reader {
 }
 
 fn is_default_reader(r: &Reader) -> bool {
-    *r == Reader::PpOcr
+    *r == Reader::Charspot
 }
 
 impl Default for ModelSettings {
     fn default() -> Self {
-        ModelSettings { enabled: true, auto_run_on_import: false, pinned: None, character_model_enabled: false, reader: Reader::PpOcr }
+        ModelSettings { enabled: true, auto_run_on_import: false, pinned: None, character_model_enabled: false, reader: Reader::Charspot }
     }
 }
 

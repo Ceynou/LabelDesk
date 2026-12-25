@@ -35,7 +35,11 @@ pub struct ModelsUi {
     pub task: Option<convert::Task>,
     /// What each zoo model loaded as (runtime, files), from the AI worker.
     pub loaded: BTreeMap<ZooId, ModelRef>,
+    /// The last error of each zoo model, from the AI worker.
+    pub failed: BTreeMap<ZooId, String>,
     pub show_log: bool,
+    /// A model being downloaded from Hugging Face into the local cache.
+    pub download: Option<(ZooId, Arc<Mutex<Progress>>, Arc<Mutex<Option<Result<PathBuf, String>>>>)>,
     /// The finished conversion was noticed (and the window looked again).
     task_seen: bool,
 }
@@ -117,6 +121,36 @@ fn muted(t: impl Into<String>) -> RichText {
 }
 
 impl App {
+    /// Download a missing model from Hugging Face (into the usual cache, checked by SHA-256).
+    fn download_row(&mut self, ui: &mut egui::Ui, id: ZooId) {
+        let running = self.models_ui.download.as_ref().map(|(d, p, _)| (*d, p.lock().unwrap().clone()));
+        ui.horizontal(|ui| {
+            match running {
+                Some((d, p)) if d == id => {
+                    ui.spinner();
+                    let frac = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!("{:.0} / {:.0} MB", p.done as f64 / 1e6, p.total as f64 / 1e6)));
+                }
+                _ => {
+                    let tip = format!("Downloads {} from huggingface.co into your Hugging Face cache ({}), checking each file's SHA-256.", id.repo(), crate::hfget::cache_dir().display());
+                    if ui.add_enabled(running.is_none(), egui::Button::new("Download")).on_hover_text(tip).clicked() {
+                        let mut files: Vec<String> = zoo::needed(id, &self.settings.models).into_iter().map(|(_, f)| f).collect();
+                        files.push("README.md".into());
+                        let (prog, result) = (Arc::new(Mutex::new(Progress::default())), Arc::new(Mutex::new(None)));
+                        let (p2, r2, repo, repaint) = (prog.clone(), result.clone(), id.repo().to_string(), ui.ctx().clone());
+                        std::thread::spawn(move || {
+                            let names: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
+                            let r = crate::hfget::download(&repo, &names, &p2);
+                            *r2.lock().unwrap() = Some(r);
+                            repaint.request_repaint();
+                        });
+                        self.models_ui.download = Some((id, prog, result));
+                    }
+                }
+            }
+        });
+    }
+
     pub fn models_window(&mut self, ctx: &egui::Context) {
         if !self.models_ui.open {
             return;
@@ -136,6 +170,18 @@ impl App {
             self.models_ui.install = None;
             look_again = true;
         }
+        let downloaded = self.models_ui.download.as_ref().and_then(|(id, _, result)| result.lock().unwrap().take().map(|r| (*id, r)));
+        if let Some((id, r)) = downloaded {
+            match r {
+                Ok(_) => {
+                    self.models_ui.failed.remove(&id);
+                    self.flash(format!("{} downloaded into the Hugging Face cache", id.name()), ctx);
+                }
+                Err(e) => self.error(format!("{}: {e}", id.name())),
+            }
+            self.models_ui.download = None;
+            look_again = true;
+        }
         if let Some(t) = &self.models_ui.task {
             let finished = !t.state.lock().unwrap().running;
             if finished && !self.models_ui.task_seen {
@@ -147,7 +193,7 @@ impl App {
         if look_again {
             self.models_ui.looked_for = None;
         }
-        if self.models_ui.install.is_some() || self.models_ui.task.as_ref().is_some_and(|t| t.state.lock().unwrap().running) || self.models_ui.refreshing.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.models_ui.install.is_some() || self.models_ui.download.is_some() || self.models_ui.task.as_ref().is_some_and(|t| t.state.lock().unwrap().running) || self.models_ui.refreshing.load(std::sync::atomic::Ordering::SeqCst) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         let mut open = self.models_ui.open;
@@ -317,7 +363,7 @@ impl App {
         ui.group(|ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("PP-OCRv6 manga").strong());
-            ui.label(muted("Finds text lines and reads them (Kellenok/PP-OCRv6_manga). Runs on the processor."));
+            ui.label(muted("The second reader (Kellenok/PP-OCRv6_manga): reads every line again so you can see where it agrees with charspot. Less accurate, so its reading is only offered, never used as the text. Runs on the processor."));
             match &snap.ppocr {
                 Some(v) => ui.label(good(format!("In the local cache: {v}"))),
                 None => ui.label(bad("Not in the local Hugging Face cache")),
@@ -350,6 +396,22 @@ impl App {
                             }
                         });
                     }
+                    ZooId::Charspot => {
+                        ui.horizontal(|ui| {
+                            ui.label("File");
+                            let mut v = self.settings.models.charspot_variant.clone();
+                            egui::ComboBox::from_id_salt("charspot-file").selected_text(zoo::CHARSPOT_VARIANTS.iter().find(|x| x.0 == v).map(|x| x.2).unwrap_or("?")).width(360.0).show_ui(ui, |ui| {
+                                for (k, _, label) in zoo::CHARSPOT_VARIANTS {
+                                    ui.selectable_value(&mut v, k.to_string(), label);
+                                }
+                            });
+                            if v != self.settings.models.charspot_variant {
+                                self.settings.models.charspot_variant = v;
+                                self.settings.save();
+                                self.models_ui.refresh(&self.settings.models);
+                            }
+                        });
+                    }
                     ZooId::KoharuLayout => {
                         ui.horizontal(|ui| {
                             ui.label("Picture size");
@@ -377,7 +439,7 @@ impl App {
                             if id.ncnn_possible() {
                                 ui.label(if ncnn { good(format!("✔ ncnn ({0}×{0})", id.ncnn_input(&self.settings.models))) } else { muted("✖ not converted to ncnn") });
                             } else {
-                                ui.label(muted("ncnn: not possible for this model (decoding is inside its graph); it is fast on the processor"));
+                                ui.label(muted(id.ncnn_note()));
                             }
                         });
                         // where it runs
@@ -435,10 +497,14 @@ impl App {
                     }
                     Some(Err(e)) => {
                         ui.label(bad(e.clone()));
+                        self.download_row(ui, id);
                     }
                     None => {
                         ui.label(muted("Looking…"));
                     }
+                }
+                if let Some(e) = self.models_ui.failed.get(&id) {
+                    ui.label(bad(format!("Last try failed: {e}")));
                 }
                 if let Some(m) = self.models_ui.loaded.get(&id) {
                     ui.label(muted(format!("Last run here: {} · {} file(s) checked", m.runtime, m.artifacts.len())));
@@ -454,8 +520,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Read a selection again with");
                 egui::ComboBox::from_id_salt("reader").selected_text(reader.name()).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut reader, Reader::PpOcr, Reader::PpOcr.name());
                     ui.selectable_value(&mut reader, Reader::Charspot, Reader::Charspot.name());
+                    ui.selectable_value(&mut reader, Reader::PpOcr, format!("{} (less accurate)", Reader::PpOcr.name()));
                 });
             });
             if reader != self.cfg().model.reader {

@@ -32,7 +32,20 @@ pub enum JobKind {
     ReadBlocks { blocks: Vec<(String, [P; 4])> },
     /// charspot on one line: its characters (and its text when it has none).
     Characters { annotation_id: String, quad: [P; 4], target_size: [u32; 2], rectified: bool },
+    /// A second, independent reading of lines another model read: (annotation, quad, size,
+    /// flatten). One run for the whole page; where the readings differ the second one becomes
+    /// an alternative.
+    SecondReading { items: Vec<(String, [P; 4], [u32; 2], bool)> },
+    /// The text check: each group is one text (a region's lines in reading order) as
+    /// (annotation, its text, its quad). Needs no picture.
+    TextCheck { groups: Vec<Vec<(String, String, [P; 4])>> },
 }
+
+/// The `config.task` of a second-reading run.
+pub const SECOND_READING: &str = "second reading";
+/// The `config.task` of a text-check run; `config.flags` holds the doubtful characters by
+/// annotation id.
+pub const TEXT_CHECK: &str = "text check";
 
 impl JobKind {
     /// The model this job needs, when it is not PP-OCR.
@@ -41,8 +54,9 @@ impl JobKind {
             JobKind::Blocks => Some(ZooId::AnimeText),
             JobKind::Layout => Some(ZooId::KoharuLayout),
             JobKind::TextMask => Some(ZooId::KoharuTextMask),
+            JobKind::TextCheck { .. } => Some(ZooId::ModernBertChar),
             JobKind::ReadBlocks { .. } | JobKind::Characters { .. } => Some(ZooId::Charspot),
-            JobKind::Recognize { .. } | JobKind::RecognizeImage { .. } if reader == Reader::Charspot => Some(ZooId::Charspot),
+            JobKind::Recognize { .. } | JobKind::RecognizeImage { .. } | JobKind::SecondReading { .. } if reader == Reader::Charspot => Some(ZooId::Charspot),
             _ => None,
         }
     }
@@ -84,6 +98,7 @@ pub struct ZooCache {
     charspot: Option<(zoo::Options, zoo::Charspot)>,
     layout: Option<(zoo::Options, zoo::KoharuLayout)>,
     mask: Option<(zoo::Options, zoo::KoharuTextMask)>,
+    check: Option<(zoo::Options, crate::textcheck::TextChecker)>,
 }
 
 macro_rules! cached {
@@ -232,6 +247,16 @@ pub fn run_job(a: &mut dyn OcrAdapter, job: &Job) -> Result<InferenceRun, String
             let r = a.recognize(image)?;
             predictions.push(prediction_single(*quad, r.text, r.score));
         }
+        JobKind::SecondReading { items } => {
+            let img = crate::util::open_image(&job.image_path)?.to_rgba8();
+            scope = RunScope::Page;
+            config.insert("task".into(), SECOND_READING.into());
+            for (i, (id, quad, size, rectified)) in items.iter().enumerate() {
+                let Ok(crop) = annotation_crop(&img, quad, *size, *rectified) else { continue };
+                let r = a.recognize(&crop)?;
+                predictions.push(Prediction { index: i, annotation_id: Some(id.clone()), label: Some(SECOND_READING.into()), ..prediction_single(*quad, r.text, r.score) });
+            }
+        }
         _ => return Err("this job needs another model".into()),
     }
     Ok(InferenceRun { id: util::new_id("run"), at: util::now(), by: job.user.clone(), model: a.model().clone(), config, scope, image_sha256: job.image_sha256.clone(), predictions })
@@ -250,17 +275,26 @@ fn prediction_single(quad: [P; 4], text: String, score: f64) -> Prediction {
     Prediction { index: 0, quad, text, recognition_score: Some((score * 1e4).round() / 1e4), status: PredictionStatus::Alternative, ..Default::default() }
 }
 
-fn box_quad(b: &[f64; 4]) -> [P; 4] {
+pub fn box_quad(b: &[f64; 4]) -> [P; 4] {
     [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]].map(|p| [geom::r2(p[0]), geom::r2(p[1])])
 }
 
-fn r4(x: f64) -> f64 {
+pub fn r4(x: f64) -> f64 {
     (x * 1e4).round() / 1e4
 }
 
 /// Run a job that needs one of the zoo models. Returns the run and, for text masks, the mask.
 pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef)) -> Result<(InferenceRun, Option<Arc<image::GrayImage>>), String> {
     let o = &job.zoo;
+    if let JobKind::TextCheck { groups } = &job.kind {
+        let name = |e: String| format!("{}: {e}", ZooId::ModernBertChar.name());
+        let run = (|| {
+            let m = cached!(cache.check, o, crate::textcheck::TextChecker, ZooId::ModernBertChar, ready);
+            text_check(m, groups, job)
+        })()
+        .map_err(name)?;
+        return Ok((run, None));
+    }
     let img = crate::util::open_image(&job.image_path)?.to_rgba8();
     let mut predictions = Vec::new();
     let mut mask = None;
@@ -383,11 +417,66 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
             predictions.push(prediction_single(*quad, text, score));
             (m.model.clone(), m.config(), RunScope::Annotation { annotation_id: annotation_id.clone(), transform: "rectified".into(), quad: *quad, target_size: *target_size })
         }
+        JobKind::SecondReading { items } => {
+            let m = cached!(cache.charspot, o, zoo::Charspot, ZooId::Charspot, ready);
+            for (i, (id, quad, size, rectified)) in items.iter().enumerate() {
+                let Ok(crop) = annotation_crop(&img, quad, *size, *rectified) else { continue };
+                let chars = m.read(&crop)?;
+                let text: String = chars.iter().map(|c| c.text.as_str()).collect();
+                let score = if chars.is_empty() { 0.0 } else { chars.iter().map(|c| c.score).sum::<f64>() / chars.len() as f64 };
+                predictions.push(Prediction { index: i, annotation_id: Some(id.clone()), label: Some(SECOND_READING.into()), ..prediction_single(*quad, text, score) });
+            }
+            let mut c = m.config();
+            c.insert("task".into(), SECOND_READING.into());
+            (m.model.clone(), c, RunScope::Page)
+        }
         JobKind::Page | JobKind::Region { .. } => return Err("this job runs with PP-OCR".into()),
+        JobKind::TextCheck { .. } => unreachable!("handled above"),
     };
     config.insert("runtime".into(), model.runtime.clone().into());
     let run = InferenceRun { id: util::new_id("run"), at: util::now(), by: job.user.clone(), model, config, scope, image_sha256: job.image_sha256.clone(), predictions };
     Ok((run, mask))
+}
+
+/// Check the texts of a page: one prediction per line (its checked text), the doubtful
+/// characters in `config.flags`.
+pub fn text_check(m: &mut crate::textcheck::TextChecker, groups: &[Vec<(String, String, [P; 4])>], job: &Job) -> Result<InferenceRun, String> {
+    let mut predictions = Vec::new();
+    let mut flags = serde_json::Map::new();
+    for g in groups {
+        let texts: Vec<&str> = g.iter().map(|x| x.1.as_str()).collect();
+        let checked = m.check(&texts)?;
+        for ((id, _, quad), c) in g.iter().zip(checked) {
+            let reason = if c.flags.is_empty() {
+                "plausible".to_string()
+            } else {
+                c.flags.iter().map(|f| match &f.suggest {
+                    Some(x) => format!("“{}” → “{x}”", f.found),
+                    None => format!("“{}”", f.found),
+                }).collect::<Vec<_>>().join(", ")
+            };
+            let low = c.flags.iter().map(|f| f.p_found).fold(f64::NAN, f64::min);
+            if !c.flags.is_empty() {
+                flags.insert(id.clone(), serde_json::to_value(&c.flags).unwrap_or_default());
+            }
+            predictions.push(Prediction {
+                index: predictions.len(),
+                quad: *quad,
+                text: c.text,
+                recognition_score: low.is_finite().then_some(low),
+                status: PredictionStatus::Proposed,
+                annotation_id: Some(id.clone()),
+                label: Some(TEXT_CHECK.into()),
+                reason,
+                ..Default::default()
+            });
+        }
+    }
+    let mut config = m.config();
+    config.insert("task".into(), TEXT_CHECK.into());
+    config.insert("flags".into(), serde_json::Value::Object(flags));
+    config.insert("runtime".into(), m.model.runtime.clone().into());
+    Ok(InferenceRun { id: util::new_id("run"), at: util::now(), by: job.user.clone(), model: m.model.clone(), config, scope: RunScope::Page, image_sha256: job.image_sha256.clone(), predictions })
 }
 
 pub fn ai_author(m: &ModelRef) -> String {
@@ -447,6 +536,25 @@ pub fn apply_run(page: &mut PageFile, mut run: InferenceRun, cfg: &ProjectConfig
             page.inference_runs.push(run);
             return res;
         }
+    }
+    if run.config.get("task").and_then(|t| t.as_str()) == Some(TEXT_CHECK) {
+        // only remembered: the audit shows the doubtful characters, nothing is changed
+        page.inference_runs.push(run);
+        return res;
+    }
+    if run.config.get("task").and_then(|t| t.as_str()) == Some(SECOND_READING) {
+        // each reading goes to its own line: where it differs it becomes an alternative
+        for p in run.predictions.iter_mut() {
+            let Some(a) = p.annotation_id.as_ref().and_then(|id| page.annotations.iter_mut().find(|a| &a.id == id)) else { continue };
+            if crate::assist::same_reading(&p.text, a.text()) {
+                p.status = PredictionStatus::Proposed;
+                p.reason = "agrees".into();
+            } else {
+                res.alternatives += propose_text(a, &p.text, &author, &now, &run.id, cfg, &p.quad);
+            }
+        }
+        page.inference_runs.push(run);
+        return res;
     }
     fit_line_text(page, &mut run, &author, &now, cfg, &mut res);
     let mut made: Vec<Option<String>> = vec![None; run.predictions.len()];

@@ -263,3 +263,117 @@ fn regions_with_transcribed_lines_need_no_transcription() {
     assert!(!missing(&pg) && !asks(&pg), "its lines carry the text");
     assert!(crate::validate::validate_page(&cfg, &pg, None).iter().any(|i| i.rule == "missing_transcription") == false);
 }
+
+/// Settings saved before Hayai replaced BiRefNet still load: the old model is skipped, the
+/// other choices are kept.
+#[test]
+fn old_model_settings_still_load() {
+    let old = r#"{"anime_variant":"m","anime_threshold":0.3,"backends":{"anime_text":"ncnn_gpu","koharu_layout":"ncnn_gpu","text_mask_birefnet":"ncnn_gpu"},"birefnet_variant":"glyph","layout_resolution":1920,"python_venv":"~/.venv"}"#;
+    let o: zoo::Options = serde_json::from_str(old).unwrap();
+    assert_eq!(o.backend(zoo::ZooId::AnimeText), crate::engine::Backend::NcnnGpu);
+    assert_eq!(o.backend(zoo::ZooId::HayaiSeg), crate::engine::Backend::Onnx, "Hayai starts on the processor");
+    assert_eq!(o.backends.len(), 2);
+    assert!((o.hayai_threshold - 0.25).abs() < 1e-6);
+}
+
+/// The real text check, when it is converted on this computer: a planted look-alike is found
+/// with the right suggestion, correct text passes, and a balloon's lines are one text.
+#[test]
+fn real_text_check_finds_a_planted_look_alike() {
+    let o = zoo::Options::default();
+    let ready = zoo::locate(zoo::ZooId::ModernBertChar, &o).map(|l| l.files.onnx.is_some()).unwrap_or(false);
+    if crate::runtime::locate(crate::runtime::Component::OnnxRuntime, None).is_none() || !ready {
+        eprintln!("text check model not converted here; skipping");
+        return;
+    }
+    let mut m = crate::textcheck::TextChecker::load(&o).unwrap();
+    let good = m.check(&["いらっしゃいませ"]).unwrap();
+    assert!(good[0].flags.is_empty(), "{:?}", good[0].flags);
+    let bad = m.check(&["ンファに座って"]).unwrap();
+    assert_eq!(bad[0].flags.len(), 1, "{:?}", bad[0].flags);
+    assert_eq!((bad[0].flags[0].at, bad[0].flags[0].suggest.as_deref()), (0, Some("ソ")));
+    // across the lines of one balloon, offsets stay in each line's own text
+    let two = m.check(&["そんなこと言われても", "困るんだけビ…"]).unwrap();
+    assert!(two[0].flags.is_empty());
+    assert_eq!((two[1].flags[0].at, two[1].flags[0].found.as_str(), two[1].flags[0].suggest.as_deref()), (5, "ビ", Some("ど")));
+}
+
+/// The text check through the AI worker's path on the sample page: one run, nothing changed,
+/// the balloon's two lines checked as one text.
+#[test]
+fn real_text_check_on_the_sample_page() {
+    let o = zoo::Options::default();
+    let ready = zoo::locate(zoo::ZooId::ModernBertChar, &o).map(|l| l.files.onnx.is_some()).unwrap_or(false);
+    if crate::runtime::locate(crate::runtime::Component::OnnxRuntime, None).is_none() || !ready {
+        eprintln!("text check model not converted here; skipping");
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("labeldesk-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let s = crate::sample::create_project(&d, "tester").unwrap();
+    let mut page = s.pages[0].clone();
+    let line = |t: &str| page.annotations.iter().find(|a| a.text() == t).unwrap().clone();
+    let (l1, l2, l3) = (line("どうして"), line("ここに？"), line("いらっしゃいませ"));
+    let q = |a: &crate::schema::Annotation| {
+        let (lo, hi) = a.geometry.bounds();
+        [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]
+    };
+    // the second line misread with a look-alike
+    let groups = vec![vec![(l1.id.clone(), "どうして".to_string(), q(&l1)), (l2.id.clone(), "ここに？".to_string(), q(&l2))], vec![(l3.id.clone(), "いらっしゃいまぜ".to_string(), q(&l3))]];
+    let e = s.entry(&page.page_id).unwrap().clone();
+    let job = crate::ai::Job { page_id: page.page_id.clone(), image_path: s.image_path(&e), image_sha256: e.sha256.clone(), kind: crate::ai::JobKind::TextCheck { groups }, pinned: None, user: "tester".into(), zoo: o.clone(), reader: crate::schema::Reader::Charspot };
+    let mut cache = crate::ai::ZooCache::default();
+    let (run, _) = crate::ai::run_zoo(&mut cache, &job, &|_, _| {}).unwrap();
+    assert_eq!(run.predictions.len(), 3);
+    let flags = run.config["flags"].as_object().unwrap().clone();
+    assert!(!flags.contains_key(&l1.id) && !flags.contains_key(&l2.id), "correct lines pass: {flags:?}");
+    let f3 = &flags[&l3.id][0];
+    assert_eq!((f3["at"].as_u64(), f3["found"].as_str(), f3["suggest"].as_str()), (Some(7), Some("ぜ"), Some("せ")), "{f3}");
+    // applied: only remembered (the line still has its own text, so the check is out of date)
+    let cfg = s.manifest.config.clone();
+    let before: Vec<String> = page.annotations.iter().map(|a| a.text().to_string()).collect();
+    crate::ai::apply_run(&mut page, run, &cfg);
+    assert_eq!(before, page.annotations.iter().map(|a| a.text().to_string()).collect::<Vec<_>>());
+    assert!(crate::assist::text_check(&page, page.get(&l1.id).unwrap()).is_some_and(|c| !c.doubtful()));
+    assert!(crate::assist::text_check(&page, page.get(&l3.id).unwrap()).is_none(), "it checked another text than the line has");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// charspot's character boxes, clipped by 3 px on every side, grow back to the characters.
+#[test]
+fn clipped_character_boxes_grow_back_to_their_strokes() {
+    let o = zoo::Options::default();
+    if crate::runtime::locate(crate::runtime::Component::OnnxRuntime, None).is_none() || zoo::locate(zoo::ZooId::Charspot, &o).is_err() {
+        eprintln!("charspot not here; skipping");
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("labeldesk-fit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let s = crate::sample::create_project(&d, "tester").unwrap();
+    let e = s.entry(&s.pages[0].page_id).unwrap().clone();
+    let img = crate::util::open_image(&s.image_path(&e)).unwrap().to_rgba8();
+    let mut m = zoo::Charspot::load(&o).unwrap();
+    let crop = crate::geom::crop(&img, [517.0, 92.0], [763.0, 448.0]).unwrap();
+    let chars = m.read(&crop).unwrap();
+    assert_eq!(chars.iter().map(|c| c.text.as_str()).collect::<String>(), "どうしてここに?");
+    let mut page = s.pages[0].clone();
+    page.annotations.clear();
+    page.annotations.push(crate::schema::Annotation::new("l".into(), crate::schema::Level::Line, &page.page_id, crate::schema::Geometry::Box { x: 517.0, y: 92.0, w: 246.0, h: 356.0, rotation_deg: 0.0 }, "t", "now"));
+    for (i, c) in chars.iter().enumerate() {
+        let b = c.bbox;
+        let mut a = crate::schema::Annotation::new(format!("c{i}"), crate::schema::Level::Char, &page.page_id, crate::schema::Geometry::Box { x: b[0] + 517.0, y: b[1] + 92.0, w: b[2] - b[0], h: b[3] - b[1], rotation_deg: 0.0 }, "t", "now");
+        a.parent = Some("l".into());
+        page.annotations.push(a);
+    }
+    for i in 0..chars.len() {
+        let mut a = page.get(&format!("c{i}")).unwrap().clone();
+        let (lo, hi) = a.geometry.bounds();
+        // the model's own box already fits
+        assert!(crate::assist::fit_label(&page, &img, &a).is_none(), "{} fits as it is", chars[i].text);
+        a.geometry = crate::schema::Geometry::Box { x: lo[0] + 3.0, y: lo[1] + 3.0, w: hi[0] - lo[0] - 6.0, h: hi[1] - lo[1] - 6.0, rotation_deg: 0.0 };
+        let (flo, fhi) = crate::assist::fit_label(&page, &img, &a).unwrap_or_else(|| panic!("{} grows", chars[i].text)).bounds();
+        let off = [flo[0] - lo[0], flo[1] - lo[1], fhi[0] - hi[0], fhi[1] - hi[1]].iter().fold(0.0f64, |m, d| m.max(d.abs()));
+        assert!(off <= 1.5, "{}: {:?}-{:?} vs {:?}-{:?}", chars[i].text, flo, fhi, lo, hi);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

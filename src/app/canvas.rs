@@ -653,7 +653,10 @@ impl App {
         let cur = pointer.map(|p| xf.i(p));
         let clamp = |c: P| [c[0].clamp(0.0, iw), c[1].clamp(0.0, ih)];
 
-        if resp.drag_started_by(PointerButton::Primary) && !space && self.tool != Tool::Pan {
+        // the mask tools own the pointer on the label being masked
+        let press = ui.input(|i| i.pointer.press_origin()).map(|p| xf.i(p));
+        let brush = !space && self.draft.is_empty() && self.mask_input(ui, &resp, cur.map(clamp), press);
+        if resp.drag_started_by(PointerButton::Primary) && !space && self.tool != Tool::Pan && !brush {
             let start = ui.input(|i| i.pointer.press_origin()).map(|p| xf.i(p)).or(cur).unwrap_or([0.0, 0.0]);
             self.drag = Drag::None;
             if self.draft.is_empty() {
@@ -705,6 +708,8 @@ impl App {
                     },
                     Tool::Box | Tool::AiRegion => Drag::NewShape { start: clamp(start) },
                     Tool::Quad if self.draft.is_empty() => Drag::NewShape { start: clamp(start) },
+                    // away from the label being masked, dragging moves the view
+                    Tool::Mask => Drag::Pan,
                     _ => Drag::None,
                 };
             }
@@ -794,9 +799,7 @@ impl App {
                                     self.new_annotation(Geometry::Quad { points: [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]] });
                                 }
                                 Tool::AiRegion => {
-                                    let p = self.page;
-                                    self.ai_job(p, ai::JobKind::Region { min: lo, max: hi });
-                                    self.flash("Reading this region in the background…", &ctx);
+                                    self.read_drawn_region(lo, hi, &ctx);
                                 }
                                 _ => {}
                             }
@@ -831,7 +834,7 @@ impl App {
         }
 
         // ---- clicks ----
-        if resp.clicked() && !space {
+        if resp.clicked() && !space && !brush {
             if let Some(c) = cur {
                 let inside = c[0] >= 0.0 && c[1] >= 0.0 && c[0] <= iw && c[1] <= ih;
                 match self.tool {
@@ -858,6 +861,10 @@ impl App {
                         }
                     }
                     Tool::Pan => {}
+                    Tool::Mask => {
+                        // pick the label to mask (the one under the pointer, smallest first)
+                        self.selection = self.hit_test(c, tol).into_iter().collect();
+                    }
                     Tool::Quad => {
                         if inside || !self.draft.is_empty() {
                             self.draft.push(clamp(c));
@@ -887,7 +894,7 @@ impl App {
                 }
             }
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() && !brush {
             match self.tool {
                 Tool::Polygon => self.finish_draft(),
                 Tool::Select => {
@@ -901,7 +908,7 @@ impl App {
                 _ => {}
             }
         }
-        if resp.secondary_clicked() {
+        if resp.secondary_clicked() && !brush {
             if !self.draft.is_empty() {
                 self.draft.pop();
             } else if let Some(c) = cur {
@@ -912,7 +919,7 @@ impl App {
                 }
             }
         }
-        if self.draft.is_empty() {
+        if self.draft.is_empty() && !brush {
             resp.context_menu(|ui| self.canvas_menu(ui));
         }
 
@@ -968,6 +975,8 @@ impl App {
                         painter.image(m.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     }
                 }
+                let hover = resp.hover_pos();
+                self.draw_masks(&ctx, &painter, img_rect, iw, hover);
             }
             None => {
                 painter.rect_filled(img_rect, 0.0, Color32::from_rgb(50, 52, 60));
@@ -1213,7 +1222,7 @@ impl App {
                 if let Some(g) = self.tighten_suggestion() {
                     let pts: Vec<Pos2> = g.outline().iter().map(|p| xf.s(*p)).collect();
                     outline(&painter, &pts, Stroke::new(1.5, GOOD), true);
-                    hint(&painter, format!("The box can be tighter around the text (green): {} applies", self.settings.shortcut("tighten")), GOOD);
+                    hint(&painter, format!("The box can fit its text better (green): {} applies", self.settings.shortcut("tighten")), GOOD);
                 }
             }
             if let Some(a) = self.primary().cloned() {
@@ -1358,7 +1367,8 @@ impl App {
                 None => "Link: click the parent of the selection".to_string(),
                 Some(k) => format!("Link “{k}”: click the target"),
             },
-            Tool::AiRegion => "AI: drag around text to read just that area".to_string(),
+            Tool::AiRegion => "AI: drag around a text region; charspot reads its lines and characters".to_string(),
+            Tool::Mask => format!("Mask: {} · {}", self.masks.sub.name(), crate::masks::role_name(&self.masks.role)),
             _ => {
                 let class = self.draw_class.as_ref().and_then(|c| cfg.class(c)).map(|c| format!(" · {}", c.name)).unwrap_or_default();
                 let req = cfg.requirement(self.draw_level, &self.draw_class.iter().cloned().collect());
@@ -1371,6 +1381,7 @@ impl App {
         painter.rect_filled(r, 6.0, Color32::from_rgba_unmultiplied(20, 21, 26, 225));
         painter.rect_filled(Rect::from_center_size(pos2(r.left() + 12.0, r.center().y), Vec2::splat(10.0)), 2.0, draw_col);
         painter.galley(pos2(r.left() + 22.0, r.top() + 5.0), galley, Color32::WHITE);
+        self.mask_toolbar(&ctx, rect, r);
     }
 
     pub fn zoom_by(&mut self, factor: f32, about: Option<Vec2>) {
