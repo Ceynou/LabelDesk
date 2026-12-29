@@ -49,8 +49,11 @@ pub fn on_edit(old: &Annotation, new: &mut Annotation, policy: &ReviewPolicy, us
     // values a person set by hand count as confirmed quick-review answers
     let (ot, nt) = (old.transcription.clone().unwrap_or_default(), new.transcription.clone().unwrap_or_default());
     let mut confirmed = Vec::new();
-    if ot.language != nt.language || ot.script != nt.script {
+    if ot.language != nt.language {
         confirmed.push("language");
+    }
+    if ot.script != nt.script {
+        confirmed.push("script");
     }
     if ot.writing_mode != nt.writing_mode || ot.direction != nt.direction {
         confirmed.push("direction");

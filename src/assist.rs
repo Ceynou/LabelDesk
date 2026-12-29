@@ -1005,6 +1005,7 @@ pub enum Suggest {
     Recognizability(Recognizability),
     Class(String),
     Language(Option<String>, Option<String>),
+    Script(String),
     Writing(WritingMode, Direction),
     Order(u32),
     ProposeChars(usize),
@@ -1149,15 +1150,24 @@ pub fn unpin_chars(page: &mut PageFile, line_id: &str) -> usize {
 }
 
 pub fn applicable(field: &str, a: &Annotation, page: &PageFile, cfg: &ProjectConfig) -> bool {
+    // the levels chosen for this question in the review setup
+    if let Some(levels) = cfg.quick.field_levels.get(field) {
+        if !levels.contains(&a.level) {
+            return false;
+        }
+        if field == "confidence" {
+            return true;
+        }
+    }
     match field {
         // a region's text is the text of its lines: it is not typed twice
         "transcription" => a.level.is_text() && !text_in_lines(page, a),
-        "recognizability" | "language" | "direction" => a.level.is_text(),
+        "recognizability" | "language" | "script" | "direction" => a.level.is_text(),
         "classes" => matches!(a.level, Level::Container | Level::Region | Level::Line | Level::Word),
         "mirrored" | "occlusion" | "quality" => a.level.is_text() || a.level == Level::Container,
         "char_boxes" => matches!(a.level, Level::Line | Level::Word | Level::Region) && !a.text().trim().is_empty() && cfg.requirement(Level::Char, &a.classes) == Requirement::Required,
         "reading_order" => !is_unordered(a, cfg) && siblings(page, a, cfg) > 1 && a.reading.as_ref().and_then(|r| r.mark).is_none(),
-        "perspective" => a.rectification.is_some() || a.classes.contains("signage"),
+        "perspective" => a.rectification.is_some() || a.classes.contains("diegetic") || a.classes.contains("signage"),
         "confidence" => a.level.is_text(),
         _ => true,
     }
@@ -1214,7 +1224,7 @@ pub fn needs(a: &Annotation, page: &PageFile, cfg: &ProjectConfig) -> Vec<Need> 
                         None => {
                             let parent_shape = a.parent.as_deref().and_then(|p| page.get(p)).map(|p| (p.level, p.geometry.kind()));
                             match parent_shape {
-                                Some((Level::Container, "polygon")) => Some((Suggest::Class("dialogue".into()), "inside a balloon".into())),
+                                Some((Level::Container, "polygon")) => Some((Suggest::Class("story".into()), "inside a balloon".into())),
                                 _ => None,
                             }
                         }
@@ -1226,23 +1236,26 @@ pub fn needs(a: &Annotation, page: &PageFile, cfg: &ProjectConfig) -> Vec<Need> 
             }
             "language" => {
                 let t = a.transcription.clone().unwrap_or_default();
-                let (dl, ds) = detect_script(&t.text);
-                let sugg = || {
-                    let lang = dl.map(String::from).or_else(|| (!cfg.default_language.is_empty()).then(|| cfg.default_language.clone()));
-                    let script = ds.map(String::from).filter(|s| s != "Hani" || cfg.default_script.is_empty()).or_else(|| (!cfg.default_script.is_empty()).then(|| cfg.default_script.clone()));
-                    let why = if dl.is_some() { "detected from the text" } else { "project default" };
-                    (Suggest::Language(lang, script), why.to_string())
-                };
+                let (dl, _) = detect_script(&t.text);
+                let lang = dl.map(String::from).or_else(|| (!cfg.default_language.is_empty()).then(|| cfg.default_language.clone()));
+                let why = if dl.is_some() { "detected from the text" } else { "project default" };
                 if t.language.is_none() {
-                    push(field, NeedKind::Missing, "which language?".into(), Some(sugg()));
-                } else if let (Some(decl), Some(det)) = (&t.script, ds) {
-                    if !script_compatible(decl, det) {
-                        push(field, NeedKind::Invalid, format!("script {decl} does not match the text ({det})"), Some(sugg()));
-                    } else if inferred {
-                        push(field, NeedKind::Unverified, format!("inferred ({src})"), None);
-                    }
+                    push(field, NeedKind::Missing, "which language?".into(), Some((Suggest::Language(lang, None), why.to_string())));
                 } else if inferred {
                     push(field, NeedKind::Unverified, format!("inferred ({src})"), None);
+                }
+            }
+            "script" => {
+                let t = a.transcription.clone().unwrap_or_default();
+                let (_, ds) = detect_script(&t.text);
+                let script = ds.map(String::from).filter(|s| s != "Hani" || cfg.default_script.is_empty()).or_else(|| (!cfg.default_script.is_empty()).then(|| cfg.default_script.clone()));
+                let why = if ds.is_some() { "detected from the text" } else { "project default" };
+                let sugg = script.map(|s| (Suggest::Script(s), why.to_string()));
+                match (&t.script, ds) {
+                    (None, _) => push(field, NeedKind::Missing, "which script?".into(), sugg),
+                    (Some(decl), Some(det)) if !script_compatible(decl, det) => push(field, NeedKind::Invalid, format!("script {decl} does not match the text ({det})"), sugg),
+                    _ if inferred => push(field, NeedKind::Unverified, format!("inferred ({src})"), None),
+                    _ => {}
                 }
             }
             "direction" => {
@@ -1355,6 +1368,10 @@ pub fn apply_suggestion(page: &mut PageFile, id: &str, s: &Suggest, cfg: &Projec
             }
             ("language", "suggestion accepted")
         }
+        Suggest::Script(sc) => {
+            a.transcription.get_or_insert_with(Default::default).script = Some(sc.clone());
+            ("script", "suggestion accepted")
+        }
         Suggest::Writing(wm, d) => {
             let t = a.transcription.get_or_insert_with(Default::default);
             t.writing_mode = *wm;
@@ -1458,6 +1475,12 @@ pub enum Pass {
     Reread,
     Transcription,
     CharBoxes,
+    /// Optional: draw character boxes still missing.
+    MissingChars,
+    /// Optional: check each character box's shape, one by one.
+    CharShapes,
+    /// Optional: check each character's transcription (suggested from its line).
+    CharText,
     Regions,
     Containers,
     Panels,
@@ -1470,12 +1493,15 @@ pub enum Pass {
 }
 
 impl Pass {
-    pub const ALL: [Pass; 14] = [
+    pub const ALL: [Pass; 17] = [
         Pass::LineBoxes,
         Pass::MissingBoxes,
         Pass::Reread,
         Pass::Transcription,
         Pass::CharBoxes,
+        Pass::MissingChars,
+        Pass::CharShapes,
+        Pass::CharText,
         Pass::Regions,
         Pass::Containers,
         Pass::Panels,
@@ -1493,13 +1519,16 @@ impl Pass {
             Pass::Reread => "Re-read lines (AI)",
             Pass::Transcription => "Transcriptions",
             Pass::CharBoxes => "Character boxes",
+            Pass::MissingChars => "Missing character boxes",
+            Pass::CharShapes => "Character box shapes",
+            Pass::CharText => "Character transcriptions",
             Pass::Regions => "Text regions",
             Pass::Containers => "Text containers",
             Pass::Panels => "Panels",
             Pass::Legibility => "Legibility",
             Pass::TextType => "Text type",
             Pass::Confidence => "Confidence",
-            Pass::Rest => "Everything else & approve",
+            Pass::Rest => "Approve each label",
             Pass::ReadingOrder => "Reading order",
             Pass::Masks => "Masks",
         }
@@ -1511,28 +1540,45 @@ impl Pass {
             Pass::Reread => "Read every line box of the page again with the AI model, now that the boxes are right.",
             Pass::Transcription => "Check each transcription against the image.",
             Pass::CharBoxes => "Propose, resize and accept the character boxes of each line.",
-            Pass::Regions => "Group lines that belong together into text regions: select lines and press Ctrl+G, or accept the suggestions.",
-            Pass::Containers => "Check the balloons, captions and signs that hold text; draw missing ones (box tool) and group them with Ctrl+G.",
-            Pass::Panels => "Check the panels; draw missing ones and group their content with Ctrl+G.",
+            Pass::MissingChars => "Draw any character box still missing (the box tool is on, at the character level), or go on.",
+            Pass::CharShapes => "Check the shape of every character box, one by one: resize from the keyboard or the edges, turn it, fit it to the ink.",
+            Pass::CharText => "Check each character's text against its picture; its line's reading is suggested.",
+            Pass::Regions => "First group lines that belong together into text regions (select lines and press Ctrl+G, or accept the suggestions); then check each region's box, one by one.",
+            Pass::Containers => "First draw missing balloons, captions and signs and group them with Ctrl+G; then check each one's box, one by one.",
+            Pass::Panels => "First draw missing panels and group their content with Ctrl+G; then check each panel's box, one by one.",
             Pass::Legibility => "How readable is each text region? A two-way answer is enough for now.",
             Pass::TextType => "What kind of text is each region?",
             Pass::Confidence => "Are you certain of this line? Refine uncertain answers later.",
-            Pass::Rest => "Answer what is still open and approve each label.",
-            Pass::ReadingOrder => "Now that every box exists, the reading order is suggested inside each parent; fix it with Alt+arrows and accept.",
+            Pass::Rest => "The last check of each label: anything the other passes left open is asked here, then the label is approved, marked as reviewed by you. Approval is what makes a label count as checked data (progress, releases, Git). Labels with nothing open can be approved all at once.",
+            Pass::ReadingOrder => "Now that every box exists, the order is checked one parent at a time: the page's top-level labels, then the inside of each panel, balloon and region. Select a label and press Alt+↑/↓ to move it; Enter accepts.",
             Pass::Masks => "Last, check each label's mask of text pixels: paint with the mouse, right-drag to erase, or take it from the picture. Enter accepts.",
         }
     }
     pub fn per_page(self) -> bool {
-        matches!(self, Pass::MissingBoxes | Pass::Reread | Pass::Regions | Pass::Containers | Pass::Panels | Pass::ReadingOrder)
+        matches!(self, Pass::MissingBoxes | Pass::MissingChars | Pass::Reread | Pass::Regions | Pass::Containers | Pass::Panels | Pass::ReadingOrder)
+    }
+    /// Off unless chosen in the review setup.
+    pub fn optional(self) -> bool {
+        matches!(self, Pass::MissingChars | Pass::CharShapes | Pass::CharText)
+    }
+    /// The level whose boxes are checked one by one after the pass's page step.
+    pub fn box_level(self) -> Option<Level> {
+        match self {
+            Pass::Regions => Some(Level::Region),
+            Pass::Containers => Some(Level::Container),
+            Pass::Panels => Some(Level::Panel),
+            _ => None,
+        }
     }
     /// Shapes can be edited (and drawn on page passes) during this pass.
     pub fn edits_shapes(self) -> bool {
-        matches!(self, Pass::LineBoxes | Pass::MissingBoxes | Pass::CharBoxes | Pass::Regions | Pass::Containers | Pass::Panels)
+        matches!(self, Pass::LineBoxes | Pass::MissingBoxes | Pass::CharBoxes | Pass::MissingChars | Pass::CharShapes | Pass::Regions | Pass::Containers | Pass::Panels)
     }
     /// The level drawn during a page pass.
     pub fn draw_level(self) -> Option<Level> {
         match self {
             Pass::MissingBoxes => Some(Level::Line),
+            Pass::MissingChars => Some(Level::Char),
             Pass::Containers => Some(Level::Container),
             Pass::Panels => Some(Level::Panel),
             Pass::Regions => Some(Level::Region),
@@ -1556,6 +1602,9 @@ pub struct Workflow {
     /// characters), not in reading order.
     #[serde(default = "yes")]
     pub least_sure_first: bool,
+    /// Only the labels of the level under review are drawn (O shows the others).
+    #[serde(default = "yes")]
+    pub focus_level: bool,
     /// How many passes the app had when this was saved (see `upgrade`).
     #[serde(default = "known_default")]
     pub known: usize,
@@ -1567,7 +1616,7 @@ fn yes() -> bool {
 
 impl Default for Workflow {
     fn default() -> Self {
-        Workflow { passes: Pass::ALL.to_vec(), missing_at_end: false, skip_checked: true, least_sure_first: true, known: Pass::ALL.len() }
+        Workflow { passes: Pass::ALL.iter().copied().filter(|p| !p.optional()).collect(), missing_at_end: false, skip_checked: true, least_sure_first: true, focus_level: true, known: Pass::ALL.len() }
     }
 }
 
@@ -1579,7 +1628,7 @@ impl Workflow {
     /// Passes added to the app after this workflow was saved are switched on once.
     pub fn upgrade(&mut self) {
         for p in Pass::ALL.iter().skip(self.known) {
-            if !self.passes.contains(p) {
+            if !self.passes.contains(p) && !p.optional() {
                 self.passes.push(*p);
             }
         }
@@ -1637,13 +1686,15 @@ pub fn pass_checked(pass: Pass, a: &Annotation, page: &PageFile, cfg: &ProjectCo
     let confirmed = |f: &str| a.checks.get(f).is_some_and(|c| matches!(c.state, CheckState::Confirmed | CheckState::NotApplicable | CheckState::Unknown));
     match pass {
         Pass::LineBoxes => confirmed("geometry"),
-        Pass::Transcription => confirmed("transcription") || a.recognizability == Some(Recognizability::Unreadable),
+        Pass::Transcription | Pass::CharText => confirmed("transcription") || a.recognizability == Some(Recognizability::Unreadable),
         Pass::CharBoxes => confirmed("char_boxes") || matches!(char_status(page, a, cfg), CharStatus::Done(_)),
         Pass::Legibility => a.recognizability.is_some() && confirmed("recognizability"),
         Pass::TextType => !a.classes.is_empty() && confirmed("classes"),
         Pass::Confidence => a.confidence.transcription.is_some() || a.confidence.geometry.is_some(),
         Pass::Rest => a.review.state >= ReviewState::HumanReviewed && !a.review.needs_rereview && blocking(&needs(a, page, cfg), &cfg.quick).is_empty(),
         Pass::Masks => confirmed("masks"),
+        Pass::Regions | Pass::Containers | Pass::Panels | Pass::CharShapes => confirmed("geometry"),
+        Pass::ReadingOrder => confirmed("children_order"),
         _ => false,
     }
 }
@@ -1670,9 +1721,35 @@ fn region_units<'a>(page: &'a PageFile) -> Vec<&'a Annotation> {
 /// `least_sure`: transcriptions come least sure first (see `doubt`) instead of in reading order.
 pub fn pass_items(page: &PageFile, cfg: &ProjectConfig, pass: Pass, filter: Option<&BTreeSet<String>>, skip_checked: bool, least_sure: bool) -> Vec<String> {
     let mut v: Vec<&Annotation> = match pass {
-        Pass::LineBoxes | Pass::Transcription | Pass::Confidence => page.annotations.iter().filter(|a| a.level == Level::Line).collect(),
+        Pass::LineBoxes | Pass::Transcription => page.annotations.iter().filter(|a| a.level == Level::Line).collect(),
+        // the levels chosen for confidence (lines unless set otherwise)
+        Pass::Confidence => match cfg.quick.field_levels.get("confidence") {
+            Some(levels) => page.annotations.iter().filter(|a| levels.contains(&a.level)).collect(),
+            None => page.annotations.iter().filter(|a| a.level == Level::Line).collect(),
+        },
         Pass::CharBoxes => page.annotations.iter().filter(|a| a.level == Level::Line && !a.text().trim().is_empty() && cfg.requirement(Level::Char, &a.classes) != Requirement::Disabled).collect(),
-        Pass::Legibility | Pass::TextType => region_units(page),
+        Pass::Legibility | Pass::TextType => {
+            let field = if pass == Pass::Legibility { "recognizability" } else { "classes" };
+            match cfg.quick.field_levels.get(field) {
+                Some(_) => page.annotations.iter().filter(|a| applicable(field, a, page, cfg)).collect(),
+                None => region_units(page),
+            }
+        }
+        Pass::Regions | Pass::Containers | Pass::Panels => {
+            let l = pass.box_level();
+            page.annotations.iter().filter(|a| Some(a.level) == l).collect()
+        }
+        Pass::CharShapes | Pass::CharText => page.annotations.iter().filter(|a| a.level == Level::Char).collect(),
+        // each parent whose children are ordered, coarse to fine
+        Pass::ReadingOrder => {
+            let mut v: Vec<&Annotation> = page.annotations.iter().filter(|a| a.level != Level::Char && ordered_children(page, cfg, Some(&a.id)).len() >= 2).collect();
+            v.sort_by_cached_key(|a| (a.level.rank(), reading_key(page, a)));
+            v.retain(|a| filter.is_none_or(|f| f.contains(&a.id)));
+            if skip_checked {
+                v.retain(|a| !pass_checked(pass, a, page, cfg));
+            }
+            return v.into_iter().map(|a| a.id.clone()).collect();
+        }
         Pass::Rest => page.annotations.iter().filter(|a| a.level != Level::Char && a.level != Level::Page).collect(),
         // the text, once everything else is annotated (the last pass)
         Pass::Masks => page.annotations.iter().filter(|a| takes_masks(page, a)).collect(),
@@ -1694,16 +1771,55 @@ pub fn pass_items(page: &PageFile, cfg: &ProjectConfig, pass: Pass, filter: Opti
 /// Steps of the given passes on a page (page passes are skipped when a filter is set).
 pub fn page_steps(page: &PageFile, cfg: &ProjectConfig, passes: &[Pass], filter: Option<&BTreeSet<String>>, skip_checked: bool, least_sure: bool) -> Vec<QueueItem> {
     let mut out = Vec::new();
+    let item = |id: Option<String>, pass: Pass| QueueItem { page_id: page.page_id.clone(), annotation_id: id, pass };
+    // the reading order is a sub-step of each level: the order inside a parent comes right after
+    // that parent's own box check (lines inside a region after the region boxes, balloons inside
+    // a panel after the panel boxes, the panels after them all); what no enabled pass covers
+    // waits for the reading order pass itself
+    let ordering = passes.contains(&Pass::ReadingOrder);
+    let host = |level: Option<Level>| -> Pass {
+        let p = match level {
+            Some(Level::Region) => Pass::Regions,
+            Some(Level::Container) => Pass::Containers,
+            Some(Level::Panel) | None => Pass::Panels,
+            _ => Pass::ReadingOrder,
+        };
+        if passes.contains(&p) { p } else { Pass::ReadingOrder }
+    };
+    let mut order_items: Vec<(Pass, Option<String>)> = Vec::new();
+    if ordering {
+        for id in pass_items(page, cfg, Pass::ReadingOrder, filter, skip_checked, false) {
+            let level = page.get(&id).map(|a| a.level);
+            order_items.push((host(level), Some(id)));
+        }
+        // the page's top level, when there are at least two labels to put in order
+        if filter.is_none() && ordered_children(page, cfg, None).len() >= 2 {
+            order_items.push((host(None), None));
+        }
+    }
     for &pass in passes {
-        if pass.per_page() {
-            if filter.is_none() {
-                out.push(QueueItem { page_id: page.page_id.clone(), annotation_id: None, pass });
-            }
+        if pass == Pass::ReadingOrder {
+            // only what no level pass took, the page's top level last
+            let mut mine: Vec<Option<String>> = order_items.iter().filter(|(h, _)| *h == Pass::ReadingOrder).map(|(_, id)| id.clone()).collect();
+            mine.sort_by_key(|id| id.is_none());
+            out.extend(mine.into_iter().map(|id| item(id, pass)));
             continue;
         }
-        for id in pass_items(page, cfg, pass, filter, skip_checked, least_sure) {
-            out.push(QueueItem { page_id: page.page_id.clone(), annotation_id: Some(id), pass });
+        if pass.per_page() {
+            if filter.is_none() {
+                out.push(item(None, pass));
+            }
+            if pass.box_level().is_none() {
+                continue;
+            }
         }
+        for id in pass_items(page, cfg, pass, filter, skip_checked, least_sure) {
+            out.push(item(Some(id), pass));
+        }
+        // this level's order sub-steps: inside each of its labels, then (after panels) the page
+        let mut mine: Vec<Option<String>> = order_items.iter().filter(|(h, _)| *h == pass).map(|(_, id)| id.clone()).collect();
+        mine.sort_by_key(|id| id.is_none());
+        out.extend(mine.into_iter().map(|id| item(id, Pass::ReadingOrder)));
     }
     out
 }
@@ -2116,15 +2232,16 @@ pub fn make_region(page: &mut PageFile, s: &RegionSuggestion, user: &str, now: &
 
 /// Labels on this page still using a retired text type (see `RETIRED_CLASSES`).
 pub fn retired_labels(page: &PageFile) -> usize {
-    page.annotations.iter().filter(|a| RETIRED_CLASSES.iter().any(|(old, _, _)| a.classes.contains(*old))).count()
+    page.annotations.iter().filter(|a| RETIRED_CLASSES.iter().any(|(old, _, _, _)| a.classes.contains(*old))).count()
 }
 
-/// Move retired text types to their replacement type and/or attribute. Returns labels changed.
+/// Move retired text types to their replacement type, attribute and tag (so no precision is
+/// lost). Returns labels changed.
 pub fn migrate_classes(page: &mut PageFile) -> usize {
     let mut n = 0;
     for a in page.annotations.iter_mut() {
         let mut changed = false;
-        for (old, new, attr) in RETIRED_CLASSES {
+        for (old, new, attr, tag) in RETIRED_CLASSES {
             if a.classes.remove(old) {
                 changed = true;
                 if let Some(c) = new {
@@ -2132,6 +2249,9 @@ pub fn migrate_classes(page: &mut PageFile) -> usize {
                 }
                 if let Some(at) = attr {
                     a.attributes.insert(at.to_string());
+                }
+                if let Some(t) = tag {
+                    a.tags.insert(t.to_string());
                 }
             }
         }
@@ -2144,13 +2264,27 @@ pub fn migrate_classes(page: &mut PageFile) -> usize {
 /// they became. Returns true when something changed.
 pub fn migrate_config(cfg: &mut ProjectConfig) -> bool {
     let before = cfg.clone();
-    cfg.text_classes.retain(|c| !RETIRED_CLASSES.iter().any(|(old, _, _)| c.id == *old));
-    for (id, name, color) in DEFAULT_CLASSES.into_iter().filter(|c| RETIRED_CLASSES.iter().any(|r| r.1 == Some(c.0))) {
-        if !cfg.text_classes.iter().any(|c| c.id == id) {
-            let at = cfg.text_classes.iter().position(|c| c.id == "background").unwrap_or(cfg.text_classes.len());
-            cfg.text_classes.insert(at, ClassDef { id: id.into(), name: name.into(), color });
-        }
+    let had_old = cfg.text_classes.iter().any(|c| RETIRED_CLASSES.iter().any(|r| r.0 == c.id));
+    cfg.text_classes.retain(|c| !RETIRED_CLASSES.iter().any(|(old, _, _, _)| c.id == *old));
+    if had_old {
+        // the broad types first, in their usual order; a project's own types keep their place
+        let mut new: Vec<ClassDef> = DEFAULT_CLASSES.iter().filter(|(id, _, _)| *id != "other").map(|(id, n, c)| cfg.text_classes.iter().find(|x| x.id == *id).cloned().unwrap_or(ClassDef { id: id.to_string(), name: n.to_string(), color: *c })).collect();
+        new.extend(cfg.text_classes.iter().filter(|c| !DEFAULT_CLASSES.iter().any(|d| d.0 == c.id) ).cloned());
+        let other = cfg.text_classes.iter().find(|c| c.id == "other").cloned().unwrap_or(ClassDef { id: "other".into(), name: "Other / unknown".into(), color: [120, 144, 156] });
+        new.push(other);
+        cfg.text_classes = new;
     }
+    // what pointed at an old type now points at its new one
+    for o in cfg.level_overrides.iter_mut() {
+        o.class = current_class(&o.class).to_string();
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    cfg.level_overrides.retain(|o| seen.insert((o.class.clone(), o.level)));
+    let mut un: Vec<String> = cfg.reading.unordered_classes.iter().map(|c| current_class(c).to_string()).collect();
+    un.dedup();
+    let mut seen = std::collections::BTreeSet::new();
+    un.retain(|c| seen.insert(c.clone()));
+    cfg.reading.unordered_classes = un;
     cfg.attributes.retain(|a| a != "rotated");
     for at in ["handwritten", "monospace"] {
         if !cfg.attributes.iter().any(|a| a == at) {
@@ -2211,7 +2345,8 @@ pub fn group_into(page: &mut PageFile, ids: &[String], cfg: &ProjectConfig, user
     let first = chain(&members[0]);
     let parent = first.into_iter().find(|p| members[1..].iter().all(|m| chain(m).contains(p)) && page.get(p).is_some_and(|x| parent_allowed(level, x.level)));
     let id = crate::util::new_id("a");
-    let mut g = Annotation::new(id.clone(), level, &page.page_id, Geometry::Box { x: geom::r2(lo[0]), y: geom::r2(lo[1]), w: geom::r2(hi[0] - lo[0]), h: geom::r2(hi[1] - lo[1]), rotation_deg: 0.0 }, user, now);
+    let shape = tilted_group_box(&members, pad).unwrap_or(Geometry::Box { x: geom::r2(lo[0]), y: geom::r2(lo[1]), w: geom::r2(hi[0] - lo[0]), h: geom::r2(hi[1] - lo[1]), rotation_deg: 0.0 });
+    let mut g = Annotation::new(id.clone(), level, &page.page_id, shape, user, now);
     g.parent = parent;
     let mut classes: BTreeMap<String, usize> = BTreeMap::new();
     for m in &members {
@@ -2720,4 +2855,495 @@ pub fn takes_masks(page: &PageFile, a: &Annotation) -> bool {
         Level::Region => !page.annotations.iter().any(|l| matches!(l.level, Level::Line | Level::Word) && l.parent.as_deref() == Some(a.id.as_str())),
         _ => false,
     }
+}
+
+/// The labels ordered inside `parent` (`None`: the page's top-level labels), in their order.
+pub fn ordered_children<'a>(page: &'a PageFile, cfg: &ProjectConfig, parent: Option<&str>) -> Vec<&'a Annotation> {
+    let mut v: Vec<&Annotation> = page.annotations.iter().filter(|a| a.parent.as_deref() == parent && a.level != Level::Char && a.level != Level::Page && !is_unordered(a, cfg)).collect();
+    v.sort_by_key(|a| (a.reading_order.unwrap_or(u32::MAX), a.level.rank()));
+    v
+}
+
+/// The tilt of a shape's own frame in degrees (boxes: their rotation; quadrilaterals: their
+/// first edge), `None` for polygons.
+pub fn shape_angle(g: &Geometry) -> Option<f64> {
+    match g {
+        Geometry::Box { rotation_deg, .. } => Some(*rotation_deg),
+        Geometry::Quad { points } => {
+            let d = [points[1][0] - points[0][0], points[1][1] - points[0][1]];
+            Some(d[1].atan2(d[0]).to_degrees())
+        }
+        _ => None,
+    }
+}
+
+/// A rotated box around tilted members that share their tilt (within 4°): the group follows
+/// the lines instead of standing upright around them. `None` when they are upright or differ.
+pub fn tilted_group_box(members: &[Annotation], pad: f64) -> Option<Geometry> {
+    let angles: Vec<f64> = members.iter().map(|m| shape_angle(&m.geometry)).collect::<Option<Vec<_>>>()?;
+    let mean = angles.iter().sum::<f64>() / angles.len() as f64;
+    if mean.abs() < 0.5 || angles.iter().any(|a| (a - mean).abs() > 4.0) {
+        return None;
+    }
+    oriented_box(&members.iter().flat_map(|m| m.geometry.outline()).collect::<Vec<P>>(), mean, pad)
+}
+
+/// The smallest box at `angle_deg` around `pts`, `pad` pixels larger on every side.
+pub fn oriented_box(pts: &[P], angle_deg: f64, pad: f64) -> Option<Geometry> {
+    if pts.is_empty() {
+        return None;
+    }
+    let (s, c) = angle_deg.to_radians().sin_cos();
+    // into the box's frame
+    let local: Vec<P> = pts.iter().map(|p| [p[0] * c + p[1] * s, -p[0] * s + p[1] * c]).collect();
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in &local {
+        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+    }
+    let (w, h) = (hi[0] - lo[0] + 2.0 * pad, hi[1] - lo[1] + 2.0 * pad);
+    let m = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    // back to the page
+    let centre = [m[0] * c - m[1] * s, m[0] * s + m[1] * c];
+    Some(Geometry::Box { x: geom::r2(centre[0] - w / 2.0), y: geom::r2(centre[1] - h / 2.0), w: geom::r2(w), h: geom::r2(h), rotation_deg: geom::r2(angle_deg) })
+}
+
+/// A polygon hugging a text region's lines: a step for each column (vertical text) or row
+/// (horizontal), so the region follows lines of different lengths. `None` when the region has
+/// fewer than two lines, or when its box already fits them nearly as well.
+pub fn outline_lines(page: &PageFile, region: &Annotation, pad: f64) -> Option<Geometry> {
+    let lines: Vec<(P, P)> = page.annotations.iter().filter(|l| matches!(l.level, Level::Line | Level::Word) && l.parent.as_deref() == Some(region.id.as_str())).map(|l| l.geometry.bounds()).collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let vertical = lines.iter().filter(|(lo, hi)| hi[1] - lo[1] > hi[0] - lo[0]).count() * 2 >= lines.len();
+    skyline(&lines, vertical, pad)
+}
+
+/// A polygon hugging a line's character boxes: a step for each character, so the line follows
+/// characters of different widths. `None` with fewer than two characters, or when its box
+/// already fits them nearly as well.
+pub fn outline_chars(page: &PageFile, line: &Annotation, pad: f64) -> Option<Geometry> {
+    let chars: Vec<(P, P)> = page.annotations.iter().filter(|c| c.level == Level::Char && c.parent.as_deref() == Some(line.id.as_str())).map(|c| c.geometry.bounds()).collect();
+    if chars.len() < 2 {
+        return None;
+    }
+    let (lo, hi) = line.geometry.bounds();
+    let vertical = line.transcription.as_ref().map(|t| matches!(t.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr)).unwrap_or(hi[1] - lo[1] > hi[0] - lo[0]);
+    // characters follow each other down a vertical line: their steps are along y
+    skyline(&chars, !vertical, pad)
+}
+
+/// The outline of rectangles laid side by side: `by_x` when they follow each other along x
+/// (each with its own top and bottom), else along y (each with its own left and right).
+fn skyline(rects: &[(P, P)], by_x: bool, pad: f64) -> Option<Geometry> {
+    let vertical = by_x;
+    let lines = rects;
+    // (start, end) across the lines' direction, (top, bottom) along it; in the frame where
+    // lines run downwards (horizontal text: x and y swapped)
+    let mut bands: Vec<[f64; 4]> = lines.iter().map(|(lo, hi)| if vertical { [lo[0], hi[0], lo[1], hi[1]] } else { [lo[1], hi[1], lo[0], hi[0]] }).collect();
+    bands.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    // lines that overlap across share one band
+    let mut merged: Vec<[f64; 4]> = Vec::new();
+    for b in bands {
+        match merged.last_mut() {
+            Some(m) if b[0] < m[1] - 0.5 => *m = [m[0].min(b[0]), m[1].max(b[1]), m[2].min(b[2]), m[3].max(b[3])],
+            _ => merged.push(b),
+        }
+    }
+    let n = merged.len();
+    // each band reaches halfway to its neighbours, so the outline has no gaps
+    let edge = |k: usize| -> (f64, f64) {
+        let a = if k == 0 { merged[0][0] - pad } else { (merged[k - 1][1] + merged[k][0]) / 2.0 };
+        let b = if k + 1 == n { merged[n - 1][1] + pad } else { (merged[k][1] + merged[k + 1][0]) / 2.0 };
+        (a, b)
+    };
+    let mut top: Vec<P> = Vec::new();
+    let mut bottom: Vec<P> = Vec::new();
+    for k in 0..n {
+        let (a, b) = edge(k);
+        let (t, u) = (merged[k][2] - pad, merged[k][3] + pad);
+        top.push([a, t]);
+        top.push([b, t]);
+        bottom.push([a, u]);
+        bottom.push([b, u]);
+    }
+    bottom.reverse();
+    let mut pts: Vec<P> = top.into_iter().chain(bottom).map(|p| if vertical { p } else { [p[1], p[0]] }).collect();
+    // drop points in the middle of a straight run
+    let mut i = 0;
+    while pts.len() > 4 && i < pts.len() {
+        let (a, b, c) = (pts[(i + pts.len() - 1) % pts.len()], pts[i], pts[(i + 1) % pts.len()]);
+        if ((a[0] - b[0]).abs() < 0.01 && (b[0] - c[0]).abs() < 0.01) || ((a[1] - b[1]).abs() < 0.01 && (b[1] - c[1]).abs() < 0.01) {
+            pts.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    let poly = Geometry::Polygon { points: pts.iter().map(|p| [geom::r2(p[0]), geom::r2(p[1])]).collect() };
+    let (lo, hi) = poly.bounds();
+    let box_area = (hi[0] - lo[0]) * (hi[1] - lo[1]);
+    (poly.area() < box_area * 0.88).then_some(poly)
+}
+
+/// A shape turned by `deg` degrees (clockwise on the page) around its centre. Boxes keep being
+/// boxes (their rotation changes); quadrilaterals and polygons turn their corners.
+pub fn rotate_shape(g: &Geometry, deg: f64) -> Geometry {
+    match g {
+        Geometry::Box { x, y, w, h, rotation_deg } => {
+            let mut r = (rotation_deg + deg) % 360.0;
+            if r > 180.0 {
+                r -= 360.0;
+            } else if r <= -180.0 {
+                r += 360.0;
+            }
+            Geometry::Box { x: *x, y: *y, w: *w, h: *h, rotation_deg: geom::r2(r) }
+        }
+        _ => {
+            let pts = g.outline();
+            if pts.is_empty() {
+                return g.clone();
+            }
+            let c = [pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64, pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64];
+            let (s, k) = deg.to_radians().sin_cos();
+            let turn = |p: &P| {
+                let d = [p[0] - c[0], p[1] - c[1]];
+                [geom::r2(c[0] + d[0] * k - d[1] * s), geom::r2(c[1] + d[0] * s + d[1] * k)]
+            };
+            match g {
+                Geometry::Quad { points } => Geometry::Quad { points: points.map(|p| turn(&p)) },
+                Geometry::Polygon { points } => Geometry::Polygon { points: points.iter().map(turn).collect() },
+                other => other.clone(),
+            }
+        }
+    }
+}
+
+/// `base` with every shape of `cuts` taken out: the largest piece left, as a polygon (a box
+/// when nothing overlaps it). Worked on a grid of at most about 500 cells a side, then the
+/// outline is simplified so straight edges stay straight. `None` when nothing is left.
+pub fn carve(base: &Geometry, cuts: &[Geometry]) -> Option<Geometry> {
+    let (lo, hi) = base.bounds();
+    let overlaps = |g: &Geometry| {
+        let (a, b) = g.bounds();
+        a[0] < hi[0] && b[0] > lo[0] && a[1] < hi[1] && b[1] > lo[1]
+    };
+    let cuts: Vec<&Geometry> = cuts.iter().filter(|g| overlaps(g)).collect();
+    if cuts.is_empty() {
+        return Some(base.clone());
+    }
+    let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+    let step = (w.max(h) / 500.0).max(1.0);
+    let (nx, ny) = ((w / step).ceil().max(1.0) as usize, (h / step).ceil().max(1.0) as usize);
+    let centre = |x: usize, y: usize| [lo[0] + (x as f64 + 0.5) * step, lo[1] + (y as f64 + 0.5) * step];
+    let mut inside = vec![false; nx * ny];
+    for y in 0..ny {
+        for x in 0..nx {
+            let c = centre(x, y);
+            inside[y * nx + x] = base.contains(c, 0.0) && !cuts.iter().any(|g| g.contains(c, 0.0));
+        }
+    }
+    // the largest piece (4-connected)
+    let mut label = vec![0usize; nx * ny];
+    let (mut best, mut best_n, mut next) = (0usize, 0usize, 1usize);
+    for s in 0..nx * ny {
+        if !inside[s] || label[s] != 0 {
+            continue;
+        }
+        let mut stack = vec![s];
+        label[s] = next;
+        let mut n = 0;
+        while let Some(i) = stack.pop() {
+            n += 1;
+            let (x, y) = (i % nx, i / nx);
+            let mut push = |j: usize| {
+                if inside[j] && label[j] == 0 {
+                    label[j] = next;
+                    stack.push(j);
+                }
+            };
+            if x > 0 { push(i - 1); }
+            if x + 1 < nx { push(i + 1); }
+            if y > 0 { push(i - nx); }
+            if y + 1 < ny { push(i + nx); }
+        }
+        if n > best_n {
+            best_n = n;
+            best = next;
+        }
+        next += 1;
+    }
+    if best_n == 0 {
+        return None;
+    }
+    let cell = |x: i64, y: i64| x >= 0 && y >= 0 && (x as usize) < nx && (y as usize) < ny && label[y as usize * nx + x as usize] == best;
+    // the piece's border as directed edges between grid corners (clockwise, y down)
+    let mut out: std::collections::HashMap<(i64, i64), Vec<(i64, i64)>> = std::collections::HashMap::new();
+    for y in 0..ny as i64 {
+        for x in 0..nx as i64 {
+            if !cell(x, y) {
+                continue;
+            }
+            if !cell(x, y - 1) { out.entry((x, y)).or_default().push((x + 1, y)); }
+            if !cell(x + 1, y) { out.entry((x + 1, y)).or_default().push((x + 1, y + 1)); }
+            if !cell(x, y + 1) { out.entry((x + 1, y + 1)).or_default().push((x, y + 1)); }
+            if !cell(x - 1, y) { out.entry((x, y + 1)).or_default().push((x, y)); }
+        }
+    }
+    // chain them into loops; the outer border is the one enclosing the most
+    let mut loops: Vec<Vec<(i64, i64)>> = Vec::new();
+    let mut starts: Vec<(i64, i64)> = out.keys().copied().collect();
+    starts.sort();
+    for s in starts {
+        while out.get(&s).is_some_and(|v| !v.is_empty()) {
+            let mut lp = vec![s];
+            let mut cur = s;
+            loop {
+                let Some(nxt) = out.get_mut(&cur).and_then(|v| v.pop()) else { break };
+                if nxt == s {
+                    break;
+                }
+                lp.push(nxt);
+                cur = nxt;
+            }
+            loops.push(lp);
+        }
+    }
+    let area = |l: &Vec<(i64, i64)>| (0..l.len()).map(|i| { let (a, b) = (l[i], l[(i + 1) % l.len()]); (a.0 * b.1 - b.0 * a.1) as f64 }).sum::<f64>() / 2.0;
+    let outer = loops.into_iter().max_by(|a, b| area(a).abs().total_cmp(&area(b).abs()))?;
+    let pts: Vec<P> = outer.iter().map(|(x, y)| [lo[0] + *x as f64 * step, lo[1] + *y as f64 * step]).collect();
+    let pts = simplify_closed(&pts, step * 1.5);
+    let pts: Vec<P> = pts.iter().map(|p| [geom::r2(p[0]), geom::r2(p[1])]).collect();
+    match pts.len() {
+        // four corners: a quadrilateral, a box when it is a rectangle
+        4 => Some(normalize_shape(Geometry::Quad { points: [pts[0], pts[1], pts[2], pts[3]] })),
+        n if n >= 3 => Some(Geometry::Polygon { points: pts }),
+        _ => None,
+    }
+}
+
+/// A closed outline with its stair-steps smoothed away (Douglas–Peucker, `tol` pixels).
+fn simplify_closed(pts: &[P], tol: f64) -> Vec<P> {
+    if pts.len() < 4 {
+        return pts.to_vec();
+    }
+    fn dp(pts: &[P], tol: f64, out: &mut Vec<P>) {
+        let (a, b) = (pts[0], pts[pts.len() - 1]);
+        let (mut far, mut at) = (0.0, 0);
+        for (i, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+            let d = geom::dist_to_segment(*p, a, b);
+            if d > far {
+                far = d;
+                at = i;
+            }
+        }
+        if far > tol {
+            dp(&pts[..=at], tol, out);
+            dp(&pts[at..], tol, out);
+        } else {
+            out.push(a);
+        }
+    }
+    // split at the point farthest from the first, simplify both halves
+    let far = (1..pts.len()).max_by(|&i, &j| geom::dist(pts[0], pts[i]).total_cmp(&geom::dist(pts[0], pts[j]))).unwrap_or(pts.len() / 2);
+    let mut out = Vec::new();
+    let mut first: Vec<P> = pts[..=far].to_vec();
+    dp(&first, tol, &mut out);
+    first = pts[far..].to_vec();
+    first.push(pts[0]);
+    dp(&first, tol, &mut out);
+    out
+}
+
+// ------------------------------------------------------------------ inheritance
+
+/// The start of a check's source when its value came from a parent.
+pub const INHERITED: &str = "inherited from its";
+
+/// The field was confirmed on this label (by a person, or inherited from a confirmed parent):
+/// only then does it flow down, so a project default on a region does not overwrite what was
+/// found for each line.
+fn confirmed_on(a: &Annotation, field: &str) -> bool {
+    a.checks.get(field).is_some_and(|c| c.state == CheckState::Confirmed)
+}
+
+/// A person set or confirmed this field on the label itself (not inherited).
+fn own_field(a: &Annotation, field: &str) -> bool {
+    let checked = a.checks.get(field).is_some_and(|c| matches!(c.state, CheckState::Confirmed | CheckState::NotApplicable | CheckState::Unknown) && !c.source.starts_with(INHERITED));
+    let typed = matches!(a.provenance.fields.get(field), Some(FieldState::Manual | FieldState::Corrected));
+    checked || typed
+}
+
+/// Lower levels take on their parents' language, script, writing direction (once confirmed on
+/// the parent) and text type, unless a person set that field on them: a region marked English
+/// makes its lines and their characters English until one of them is changed. An inherited value
+/// carries the parent's confirmation. Returns the labels changed.
+pub fn inherit(page: &mut PageFile, user: &str, now: &str) -> usize {
+    let depth = |page: &PageFile, a: &Annotation| {
+        let (mut d, mut cur) = (0, a.parent.clone());
+        while let (Some(p), true) = (cur, d < 16) {
+            d += 1;
+            cur = page.get(&p).and_then(|x| x.parent.clone());
+        }
+        d
+    };
+    let mut order: Vec<(usize, String)> = page.annotations.iter().filter(|a| a.parent.is_some() && a.level.is_text()).map(|a| (depth(page, a), a.id.clone())).collect();
+    order.sort();
+    let mut changed = 0;
+    for (_, id) in order {
+        let Some(a) = page.get(&id).cloned() else { continue };
+        // the nearest ancestor that has a value for the field (and the ancestor's check)
+        let ancestor = |pick: &dyn Fn(&Annotation) -> bool| {
+            let (mut cur, mut guard) = (a.parent.clone(), 0);
+            while let (Some(p), true) = (cur, guard < 16) {
+                guard += 1;
+                let x = page.get(&p)?;
+                if pick(x) {
+                    return Some(x.clone());
+                }
+                cur = x.parent.clone();
+            }
+            None
+        };
+        let mut b = a.clone();
+        let set = |b: &mut Annotation, field: &str, from: &Annotation| {
+            let confirmed = from.checks.get(field).is_some_and(|c| c.state == CheckState::Confirmed);
+            let state = if confirmed { CheckState::Confirmed } else { CheckState::Inferred };
+            let source = format!("{INHERITED} {}", from.level.name().to_lowercase());
+            if b.checks.get(field).is_none_or(|c| c.state != state || c.source != source) {
+                set_check(b, field, state, user, now, &source, false);
+            }
+        };
+        if a.transcription.is_some() {
+            if !own_field(&a, "language") {
+                if let Some(p) = ancestor(&|x| x.transcription.as_ref().is_some_and(|t| t.language.is_some()) && confirmed_on(x, "language")) {
+                    b.transcription.as_mut().unwrap().language = p.transcription.as_ref().and_then(|t| t.language.clone());
+                    set(&mut b, "language", &p);
+                }
+            }
+            if !own_field(&a, "script") {
+                if let Some(p) = ancestor(&|x| x.transcription.as_ref().is_some_and(|t| t.script.is_some()) && confirmed_on(x, "script")) {
+                    b.transcription.as_mut().unwrap().script = p.transcription.as_ref().and_then(|t| t.script.clone());
+                    set(&mut b, "script", &p);
+                }
+            }
+            if !own_field(&a, "direction") {
+                if let Some(p) = ancestor(&|x| x.transcription.is_some() && x.level.is_text() && confirmed_on(x, "direction")) {
+                    let pt = p.transcription.as_ref().unwrap();
+                    let t = b.transcription.as_mut().unwrap();
+                    t.writing_mode = pt.writing_mode;
+                    t.direction = pt.direction;
+                    set(&mut b, "direction", &p);
+                }
+            }
+        }
+        if a.level != Level::Char && !own_field(&a, "classes") {
+            if let Some(p) = ancestor(&|x| matches!(x.level, Level::Region | Level::Container | Level::Line | Level::Word) && !x.classes.is_empty()) {
+                b.classes = p.classes.clone();
+                set(&mut b, "classes", &p);
+            }
+        }
+        if b != a {
+            if let Some(x) = page.get_mut(&id) {
+                *x = b;
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+/// What a character's line says at its place: the line's non-space graphemes paired with its
+/// characters in reading order, when they line up.
+pub fn char_text_from_line(page: &PageFile, c: &Annotation) -> Option<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let line = page.get(c.parent.as_deref()?)?;
+    let mut kids: Vec<&Annotation> = page.annotations.iter().filter(|x| x.level == Level::Char && x.parent.as_deref() == Some(line.id.as_str())).collect();
+    kids.sort_by_cached_key(|x| reading_key(page, x));
+    let g: Vec<&str> = line.text().graphemes(true).filter(|g| !g.trim().is_empty()).collect();
+    if g.len() != kids.len() {
+        return None;
+    }
+    let k = kids.iter().position(|x| x.id == c.id)?;
+    Some(g[k].to_string())
+}
+
+// ------------------------------------------------------------------ linked lines
+
+/// Lines that belong together without a region around them (a title spread over the cover):
+/// each points to the next with a `continues` relation, in reading order.
+pub const CONTINUES: &str = "continues";
+
+/// Link these labels into one text, in reading order (earlier links among them are replaced).
+/// Returns how many links were made.
+pub fn link_lines(page: &mut PageFile, ids: &[String]) -> usize {
+    let mut v: Vec<&Annotation> = ids.iter().filter_map(|id| page.get(id)).collect();
+    if v.len() < 2 {
+        return 0;
+    }
+    v.sort_by_cached_key(|a| reading_key(page, a));
+    let chain: Vec<String> = v.iter().map(|a| a.id.clone()).collect();
+    unlink_lines(page, &chain);
+    for w in chain.windows(2) {
+        if let Some(a) = page.get_mut(&w[0]) {
+            a.relations.push(Relation { kind: CONTINUES.into(), target: w[1].clone() });
+        }
+    }
+    chain.len() - 1
+}
+
+/// Take these labels out of the texts they were linked into.
+pub fn unlink_lines(page: &mut PageFile, ids: &[String]) -> usize {
+    let mut n = 0;
+    for a in page.annotations.iter_mut() {
+        let before = a.relations.len();
+        let mine = ids.contains(&a.id);
+        a.relations.retain(|r| !(r.kind == CONTINUES && (mine || ids.contains(&r.target))));
+        n += before - a.relations.len();
+    }
+    n
+}
+
+/// The whole linked text a label is part of, first to last (just itself when it is not linked).
+pub fn linked_text(page: &PageFile, id: &str) -> Vec<String> {
+    let next = |id: &str| page.get(id).and_then(|a| a.relations.iter().find(|r| r.kind == CONTINUES).map(|r| r.target.clone()));
+    let prev = |id: &str| page.annotations.iter().find(|a| a.relations.iter().any(|r| r.kind == CONTINUES && r.target == id)).map(|a| a.id.clone());
+    let mut first = id.to_string();
+    let mut guard = 0;
+    while let (Some(p), true) = (prev(&first), guard < 200) {
+        first = p;
+        guard += 1;
+    }
+    let mut out = vec![first.clone()];
+    let mut cur = first;
+    while let (Some(n), true) = (next(&cur), out.len() < 200) {
+        if out.contains(&n) {
+            break;
+        }
+        out.push(n.clone());
+        cur = n;
+    }
+    out
+}
+
+/// The questions the advanced review settings can switch per level, with their names.
+pub const LEVEL_FIELDS: [(&str, &str); 7] = [
+    ("transcription", "Transcription"),
+    ("recognizability", "Legibility"),
+    ("classes", "Text type"),
+    ("language", "Language"),
+    ("script", "Script"),
+    ("direction", "Writing direction"),
+    ("confidence", "Your confidence"),
+];
+
+/// The levels a question is asked for when the project has not chosen (what the passes do).
+pub fn usual_levels(field: &str) -> BTreeSet<Level> {
+    let v: &[Level] = match field {
+        "recognizability" => &[Level::Region, Level::Line],
+        "classes" => &[Level::Container, Level::Region, Level::Line, Level::Word],
+        "confidence" => &[Level::Line],
+        _ => &[Level::Region, Level::Line, Level::Word, Level::Char],
+    };
+    v.iter().copied().collect()
 }

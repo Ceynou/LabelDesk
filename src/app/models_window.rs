@@ -132,12 +132,12 @@ impl App {
                     ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!("{:.0} / {:.0} MB", p.done as f64 / 1e6, p.total as f64 / 1e6)));
                 }
                 _ => {
-                    let tip = format!("Downloads {} from huggingface.co into your Hugging Face cache ({}), checking each file's SHA-256.", id.repo(), crate::hfget::cache_dir().display());
+                    let tip = format!("Downloads {} from huggingface.co into your Hugging Face cache ({}), checking each file's SHA-256.", id.repo_for(&self.settings.models), crate::hfget::cache_dir().display());
                     if ui.add_enabled(running.is_none(), egui::Button::new("Download")).on_hover_text(tip).clicked() {
                         let mut files: Vec<String> = zoo::needed(id, &self.settings.models).into_iter().map(|(_, f)| f).collect();
                         files.push("README.md".into());
                         let (prog, result) = (Arc::new(Mutex::new(Progress::default())), Arc::new(Mutex::new(None)));
-                        let (p2, r2, repo, repaint) = (prog.clone(), result.clone(), id.repo().to_string(), ui.ctx().clone());
+                        let (p2, r2, repo, repaint) = (prog.clone(), result.clone(), id.repo_for(&self.settings.models), ui.ctx().clone());
                         std::thread::spawn(move || {
                             let names: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
                             let r = crate::hfget::download(&repo, &names, &p2);
@@ -386,7 +386,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(id.name()).strong());
-                    ui.label(muted(format!("{} · licence {}", id.repo(), id.license())));
+                    ui.label(muted(format!("{} · licence {}", id.repo_for(&self.settings.models), id.license())));
                 });
                 ui.label(id.does());
                 // variant choices
@@ -407,6 +407,20 @@ impl App {
                         });
                     }
                     ZooId::Charspot => {
+                        ui.horizontal(|ui| {
+                            ui.label("Size");
+                            let mut v = self.settings.models.charspot_size.clone();
+                            egui::ComboBox::from_id_salt("charspot-size").selected_text(zoo::CHARSPOT_SIZES.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("?")).width(320.0).show_ui(ui, |ui| {
+                                for (k, label) in zoo::CHARSPOT_SIZES {
+                                    ui.selectable_value(&mut v, k.to_string(), label);
+                                }
+                            });
+                            if v != self.settings.models.charspot_size {
+                                self.settings.models.charspot_size = v;
+                                self.settings.save();
+                                self.models_ui.refresh(&self.settings.models);
+                            }
+                        });
                         ui.horizontal(|ui| {
                             ui.label("File");
                             let mut v = self.settings.models.charspot_variant.clone();
@@ -629,11 +643,6 @@ impl App {
                     let mut x = t.birefnet_threshold as f64;
                     pct(ui, &mut x, 0.1, 0.9, "text pixel threshold", "A pixel is a letter above this probability. Higher gives thinner masks.");
                     t.birefnet_threshold = x as f32;
-                }
-                Some(ZooId::KoharuTextMask) => {
-                    let mut x = t.textmask_threshold as f64;
-                    pct(ui, &mut x, 0.1, 0.9, "text pixel threshold", "A pixel is text above this probability.");
-                    t.textmask_threshold = x as f32;
                 }
                 Some(ZooId::ModernBertChar) => {
                     pct(ui, &mut t.check_doubt, 0.001, 0.2, "doubtful below", "A character is doubtful when the model finds it less likely than this in its sentence. Higher doubts more.");

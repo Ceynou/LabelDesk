@@ -27,16 +27,17 @@ cargo run -- --screenshot shots/review.png  # renders ~120 frames, saves a PNG, 
 | `src/assist.rs` | assisted annotation: character proposals (incl. monospace and tate-chu-yoko), reading order, quick-review needs, review workflow passes (`Pass`, `Workflow`, `page_steps`), grouping, shape helpers, fitting boxes to the ink (`fit_to_ink`, `fit_label`), model confidence (`sureness`, `doubt`), taxonomy migration |
 | `src/ai.rs`, `src/ocr.rs`, `src/ctc_lm.rs` | background OCR worker, PP-OCRv6 manga adapter, CTC + language-model decoder |
 | `src/models.rs` | model capabilities (lines, reading, characters, regions, balloons, panels, masks, order) and known/planned models |
-| `src/zoo.rs` | AnimeText, charspot (muscgab/manga-ocr-charspot-base), Koharu text-mask, Hayai segmentation (M and L), BiRefNet text masks and the text check's options; per-model advanced settings (`Options::tune`): locating files in the HF cache, pre/post-processing, line grouping, instance masks, mask outlines |
+| `src/zoo.rs` | AnimeText, charspot v2 (muscgab/manga-ocr-charspot-v2-<size>, `ZooId::repo_for`), Hayai segmentation (M and L), BiRefNet text masks and the text check's options; per-model advanced settings (`Options::tune`): locating files in the HF cache, pre/post-processing, line grouping, instance masks, mask outlines |
 | `src/textcheck.rs` | the optional text check (ModernBERT manga characters): the model card's normalization with each character's origin, its own ONNX Runtime session (int64 inputs), doubtful characters and suggestions |
 | `src/hfget.rs` | downloading a model into the Hugging Face cache layout (blobs by SHA-256, snapshot links, `refs/main`) |
 | `src/masks.rs` | instance mask buffers: brush, fill, lasso, flood fill, paste, crop, content-addressed PNGs |
 | `src/app/mask_edit.rs`, `src/app/model_masks.rs` | the Mask tool (text labels only, painted on a virtual picture of the label alone), its floating bar and the Mask tab; page models in the background: Hayai M or L proposing the chosen classes, BiRefNet's text masks on a picture of the text boxes alone (`zoo::text_only`) |
 | `src/engine.rs`, `src/ncnn.rs` | one `Engine` over ONNX Runtime or ncnn (Vulkan GPU / CPU); ncnn's C API loaded at run time |
 | `src/runtime.rs` | data folder, pinned official downloads (ONNX Runtime, ncnn, pnnx) with SHA-256, probing libraries in a child process, cached file hashes |
-| `src/convert.rs`, `convert/export_koharu.py` (Koharu text masks), `convert/export_birefnet.py`, `convert/export_modernbert.py` | conversions: PyTorch → ONNX in the chosen Python venv, ONNX → ncnn with pnnx; `conversion.json` records |
+| `src/convert.rs`, `convert/export_birefnet.py`, `convert/export_modernbert.py` | conversions: PyTorch → ONNX in the chosen Python venv, ONNX → ncnn with pnnx; `conversion.json` records |
 | `src/app/models_window.rs` | the Models window |
 | `src/app/pipeline.rs` | pre-annotation as the person chose it (`Steps`: which model finds panels, balloons, text regions, sound effects; which steps run; the Pipeline window): layout (Hayai, no masks) → text regions (AnimeText) → reading (charspot on each text region) → second reading (PP-OCR) → reading order → text check (optional), page by page, each step waiting for the previous; the texts the text check gets; the AI region tool |
+| `src/app/paint_first.rs` | painting a free mask with the Mask tool, then making a label from it |
 | `src/app/sheet.rs` | the transcription sheet: every line of a page with its crop, agreement of the two readers, confirming many lines in one step |
 | `src/zoo_tests.rs` | proposals from the added models; real models on the sample page when installed |
 | `src/git.rs` | committing reviewed pages (only that page's files) |

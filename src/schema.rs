@@ -1348,8 +1348,12 @@ pub struct ReadingConventions {
     pub unordered_classes: Vec<String>,
 }
 
+pub fn default_zoom_fill() -> f32 {
+    0.7
+}
+
 pub fn default_unordered() -> Vec<String> {
-    ["background", "sfx", "page_number"].iter().map(|s| s.to_string()).collect()
+    ["diegetic", "sfx", "paratext"].iter().map(|s| s.to_string()).collect()
 }
 
 impl Default for ReadingConventions {
@@ -1359,12 +1363,13 @@ impl Default for ReadingConventions {
 }
 
 /// Fields offered by the quick review checklist.
-pub const QUICK_FIELDS: [(&str, &str); 13] = [
+pub const QUICK_FIELDS: [(&str, &str); 14] = [
     ("geometry", "Box shape"),
     ("transcription", "Transcription"),
     ("recognizability", "Legibility"),
     ("classes", "Text type"),
-    ("language", "Language / script"),
+    ("language", "Language"),
+    ("script", "Script (writing system)"),
     ("direction", "Writing direction"),
     ("mirrored", "Mirrored"),
     ("occlusion", "Occlusion"),
@@ -1398,11 +1403,19 @@ impl Default for CharPolicy {
 pub struct QuickReviewPolicy {
     /// Ids from `QUICK_FIELDS` that every applicable annotation must have answered.
     pub required_fields: Vec<String>,
+    /// Which levels each question is asked for (Review setup → advanced). A field missing here
+    /// keeps its usual levels (`assist::usual_levels`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_levels: BTreeMap<String, BTreeSet<Level>>,
     /// Inferred values must be confirmed one by one (otherwise approving accepts them together).
     pub confirm_inferred_individually: bool,
     pub allow_batch_metadata: bool,
-    /// Extra room around the annotation in focused review, as a share of its size.
+    /// Extra room around the annotation in focused review, as a share of its size (older
+    /// setting, kept for files that have it; `zoom_fill` is used).
     pub zoom_margin: f32,
+    /// Share of the view the reviewed box fills in focused review.
+    #[serde(default = "default_zoom_fill")]
+    pub zoom_fill: f32,
     /// Model recognition score below which an annotation counts as low confidence.
     pub low_confidence: f64,
     #[serde(default)]
@@ -1419,10 +1432,12 @@ fn default_straighten() -> f64 {
 impl Default for QuickReviewPolicy {
     fn default() -> Self {
         QuickReviewPolicy {
-            required_fields: ["transcription", "recognizability", "classes", "language", "direction", "char_boxes", "reading_order"].iter().map(|s| s.to_string()).collect(),
+            required_fields: ["transcription", "recognizability", "classes", "language", "script", "direction", "char_boxes", "reading_order"].iter().map(|s| s.to_string()).collect(),
+            field_levels: BTreeMap::new(),
             confirm_inferred_individually: false,
             allow_batch_metadata: true,
             zoom_margin: 0.35,
+            zoom_fill: default_zoom_fill(),
             low_confidence: 0.85,
             chars: CharPolicy::default(),
             straighten_max_deg: default_straighten(),
@@ -1430,41 +1445,73 @@ impl Default for QuickReviewPolicy {
     }
 }
 
-/// Text that is about the book rather than inside the story.
-pub const PUBLISHING_CLASSES: [(&str, &str, [u8; 3]); 3] = [
-    ("title", "Title / logo", [255, 213, 79]),
-    ("credits", "Credits & publishing", [161, 136, 127]),
-    ("page_number", "Page number", [176, 190, 197]),
-];
-
-/// Text types. Handwriting, furigana and other looks are attributes, not types.
-/// `secondary`: meant to be read but outside the dialogue (screens, notes, captions in the art);
-/// `background`: part of the drawing, may be read but is not part of the story text.
-pub const DEFAULT_CLASSES: [(&str, &str, [u8; 3]); 11] = [
-    ("dialogue", "Dialogue", [66, 165, 245]),
-    ("thought", "Thought", [126, 87, 194]),
-    ("narration", "Narration", [38, 198, 218]),
-    ("signage", "Signage", [255, 167, 38]),
-    ("secondary", "Secondary text", [0, 172, 193]),
-    ("background", "Background text", [141, 110, 99]),
+/// Text types: a few broad kinds. Finer distinctions are tags (`CLASS_TAGS`); handwriting,
+/// furigana and other looks are attributes.
+pub const DEFAULT_CLASSES: [(&str, &str, [u8; 3]); 5] = [
+    ("story", "Story text", [66, 165, 245]),
+    ("diegetic", "Diegetic (in-world text)", [255, 167, 38]),
     ("sfx", "Sound effect", [239, 83, 80]),
-    ("title", "Title / logo", [255, 213, 79]),
-    ("credits", "Credits & publishing", [161, 136, 127]),
-    ("page_number", "Page number", [176, 190, 197]),
+    ("paratext", "Titles & publishing", [255, 213, 79]),
     ("other", "Other / unknown", [120, 144, 156]),
 ];
+
+/// Tags offered for more precision inside each text type.
+pub const CLASS_TAGS: [(&str, &[&str]); 3] = [
+    ("story", &["dialogue", "thought", "narration", "aside"]),
+    ("diegetic", &["sign", "screen", "label", "book", "poster", "packaging", "background"]),
+    ("paratext", &["title", "credits", "page_number"]),
+];
+
+/// What each default text type covers (shown when choosing one).
+pub fn class_hint(id: &str) -> &'static str {
+    match id {
+        "story" => "Text the reader reads as the story: dialogue, thoughts, narration, asides",
+        "diegetic" => "Text inside the story's world, that the characters could see: signs, screens, labels, book covers, posters, packaging, writing in the background",
+        "sfx" => "Sound effects",
+        "paratext" => "Text about the book rather than in the story: titles and logos, credits, publishing details, page numbers",
+        "other" => "Anything else, or not sure",
+        _ => "",
+    }
+}
 
 /// Optional attributes; projects add, rename or remove them. Rotation is not an attribute: it is
 /// part of the orientation, like mirroring.
 pub const DEFAULT_ATTRIBUTES: [&str; 6] = ["handwritten", "furigana", "monospace", "stylized", "outlined", "curved"];
 
-/// Old text types that became attributes or merged into other types (schema 1.1 → 1.2).
-pub const RETIRED_CLASSES: [(&str, Option<&str>, Option<&str>); 3] = [
-    // (old class, new class, attribute added)
-    ("handwritten", None, Some("handwritten")),
-    ("decorative", Some("background"), None),
-    ("screen", Some("secondary"), None),
+/// What the default attributes mean.
+pub fn attribute_hint(id: &str) -> &'static str {
+    match id {
+        "handwritten" => "Written by hand rather than typeset",
+        "furigana" => "Small reading aid printed beside other text (ruby)",
+        "monospace" => "Every character takes the same width (typewriter, digital displays): character boxes are then proposed in equal cells",
+        "stylized" => "Drawn or decorated lettering",
+        "outlined" => "Letters drawn as outlines or with a contour",
+        "curved" => "Follows a curve rather than a straight line",
+        _ => "",
+    }
+}
+
+/// Old text types that became attributes, tags or merged into broader types:
+/// (old type, new type, attribute added, tag added).
+pub const RETIRED_CLASSES: [(&str, Option<&str>, Option<&str>, Option<&str>); 12] = [
+    ("handwritten", None, Some("handwritten"), None),
+    ("decorative", Some("diegetic"), None, Some("background")),
+    ("screen", Some("diegetic"), None, Some("screen")),
+    ("dialogue", Some("story"), None, Some("dialogue")),
+    ("thought", Some("story"), None, Some("thought")),
+    ("narration", Some("story"), None, Some("narration")),
+    ("secondary", Some("story"), None, Some("aside")),
+    ("signage", Some("diegetic"), None, Some("sign")),
+    ("background", Some("diegetic"), None, Some("background")),
+    ("title", Some("paratext"), None, Some("title")),
+    ("credits", Some("paratext"), None, Some("credits")),
+    ("page_number", Some("paratext"), None, Some("page_number")),
 ];
+
+/// The type an old type id now goes under (itself when it is current).
+pub fn current_class(id: &str) -> &str {
+    RETIRED_CLASSES.iter().find(|r| r.0 == id).and_then(|r| r.1).unwrap_or(id)
+}
 
 impl Default for ProjectConfig {
     fn default() -> Self {

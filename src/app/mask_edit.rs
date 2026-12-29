@@ -754,8 +754,9 @@ impl App {
                 let target = self.mask_target();
                 match target.as_ref().and_then(|id| self.ann(id)).cloned() {
                     None => {
-                        ui.label(RichText::new("Mask tool: click a label to mask it").strong());
+                        ui.label(RichText::new("Mask tool: click a text label to mask it").strong());
                         ui.label(RichText::new("Or Mask tab → Find masks.  Esc leaves the tool.").color(MUTED).size(11.5));
+                        self.loose_bar(ui);
                     }
                     Some(a) => {
                         let st = MaskState::of(&a);

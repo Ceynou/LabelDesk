@@ -198,6 +198,19 @@ impl App {
                     self.propose_or_accept_chars(&ctx);
                     ui.close();
                 }
+                let lines_sel = self.selection.iter().filter(|id| self.ann(id).is_some_and(|a| matches!(a.level, Level::Line | Level::Word | Level::Region))).count();
+                if ui.add_enabled(lines_sel >= 2, egui::Button::new("Link the selected lines as one text (no box)")).on_hover_text("For lines that go together but are spread out (a title over the cover): they are linked in reading order, with no region drawn around them").clicked() {
+                    let ids = self.selection.clone();
+                    let n = self.op(move |p, _, _, _| crate::assist::link_lines(p, &ids)).unwrap_or(0);
+                    self.flash(format!("{} labels linked as one text (Ctrl+Z undoes)", n + 1), &ctx);
+                    ui.close();
+                }
+                let linked = self.cur().is_some_and(|p| self.selection.iter().any(|id| crate::assist::linked_text(p, id).len() > 1));
+                if ui.add_enabled(linked, egui::Button::new("Unlink the selected lines")).clicked() {
+                    let ids = self.selection.clone();
+                    self.op(move |p, _, _, _| crate::assist::unlink_lines(p, &ids));
+                    ui.close();
+                }
                 if ui.button(format!("Group the selection (or nearby lines) into a parent   {}", self.settings.shortcut("make_regions"))).clicked() {
                     self.make_regions(&ctx);
                     ui.close();
@@ -261,6 +274,10 @@ impl App {
                 }
                 ui.separator();
                 ui.checkbox(&mut self.show_order, "Reading order numbers");
+                let key = self.settings.shortcut("text_beside");
+                if ui.checkbox(&mut self.settings.text_beside, format!("Text beside each line   {key}")).on_hover_text("Each line's transcription drawn next to it on the page, in blue, to compare with the picture").changed() {
+                    self.settings.save();
+                }
                 ui.label(RichText::new("Name tags").color(MUTED).size(11.0));
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.labels, ShowLabels::Auto, "Where they fit");
@@ -330,11 +347,6 @@ impl App {
                 if item(ui, "Find text blocks on all pages (AnimeText)", crate::zoo::ZooId::AnimeText, has && n > 1).clicked() {
                     let all: Vec<usize> = (0..n).collect();
                     self.ai_zoo_pages(&all, ai::JobKind::Blocks, &ctx);
-                    ui.close();
-                }
-                if item(ui, "Mark the text pixels of this page (Koharu text masks)", crate::zoo::ZooId::KoharuTextMask, has).clicked() {
-                    let p = self.page;
-                    self.ai_zoo_pages(&[p], ai::JobKind::TextMask, &ctx);
                     ui.close();
                 }
                 let nsel = self.selection.len();
@@ -504,6 +516,7 @@ impl App {
                 Tool::Order => ("Reading order", "Click items in the order a reader reads them. Starting a group renumbers it."),
                 Tool::Link => ("Link", "With items selected, click their parent (bubble, panel…)."),
                 Tool::AiRegion => ("AI region", "Drag around a text region: it is added, and charspot reads its lines, text and characters in the background."),
+                Tool::PanelCut => ("Panel cut", "Drag an area: it becomes a panel, minus the panels it touches and any boxes you had selected. Then click a box to take it out of that panel too."),
                 Tool::Mask => ("Mask", "Click a text label, then paint its mask on the text alone: B brush, E eraser, G fill, L lasso, M box, [ ] size, 1–3 kind, N next, Enter right. Drag elsewhere to move the view; Esc leaves."),
             };
             ui.label(RichText::new(name).strong().color(ACCENT));
@@ -730,6 +743,7 @@ impl App {
                 (Tool::Link, Icon::Link, "Link to parent", "tool_link"),
                 (Tool::AiRegion, Icon::Ai, "AI: read a region", "tool_ai_region"),
                 (Tool::Mask, Icon::Brush, "Mask: paint instance masks", "tool_mask"),
+                (Tool::PanelCut, Icon::Rect, "Panel from an area, minus the panels it touches", "tool_panel_cut"),
             ];
             for (t, icon, tip, action) in tools {
                 let tip = format!("{tip}  ({})", self.settings.shortcut(action));

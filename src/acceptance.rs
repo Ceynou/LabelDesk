@@ -90,7 +90,7 @@ fn s4_geometry_edits_keep_text_and_text_edits_keep_geometry() {
 fn s5_flatten_a_sign() {
     let (s, _d) = sample_store("s5");
     let page = &s.pages[0];
-    let sign = page.annotations.iter().find(|a| a.classes.contains("signage") && a.level == Level::Container).unwrap();
+    let sign = page.annotations.iter().find(|a| a.classes.contains("diegetic") && a.level == Level::Container).unwrap();
     let r = sign.rectification.as_ref().unwrap();
     assert_eq!(r.role, QuadRole::Surface);
     let img = image::open(s.image_path(s.entry(&page.page_id).unwrap())).unwrap().to_rgba8();

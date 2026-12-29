@@ -71,22 +71,37 @@ impl App {
             ui.label(RichText::new("Language").color(MUTED));
             for l in cfg.languages.iter().take(5) {
                 if ui.small_button(l).on_hover_text("for the selection").clicked() {
-                    let (l2, s) = (l.clone(), crate::assist::detect_script(&format!("{}", l)).1.map(String::from));
-                    let script = match l.as_str() {
-                        "ja" => "Jpan",
-                        "ko" => "Kore",
-                        "zh" => "Hans",
-                        _ => "Latn",
-                    }
-                    .to_string();
-                    let _ = s;
+                    let l2 = l.clone();
                     let n = self.batch("language", move |a, _, _| {
                         if let Some(t) = &mut a.transcription {
                             t.language = Some(l2.clone());
-                            t.script = Some(script.clone());
                         }
                     });
                     self.flash(format!("Language {l} set for {n} annotation(s)"), &ctx);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Script").color(MUTED));
+            if ui.small_button("from each text").on_hover_text("Each label gets the script its own text shows (kana only, kanji only, mixed…)").clicked() {
+                let n = self.batch("script", |a, _, _| {
+                    if let Some(t) = &mut a.transcription {
+                        if let Some(s) = crate::assist::detect_script(&t.text).1 {
+                            t.script = Some(s.to_string());
+                        }
+                    }
+                });
+                self.flash(format!("Script set from the text for {n} annotation(s)"), &ctx);
+            }
+            for s in ["Jpan", "Hira", "Kana", "Hani", "Latn"] {
+                if ui.small_button(s).on_hover_text(super::review_mode::script_name(s)).clicked() {
+                    let s2 = s.to_string();
+                    let n = self.batch("script", move |a, _, _| {
+                        if let Some(t) = &mut a.transcription {
+                            t.script = Some(s2.clone());
+                        }
+                    });
+                    self.flash(format!("Script {s} set for {n} annotation(s)"), &ctx);
                 }
             }
             if ui.small_button("…for the whole page").on_hover_text("Selects every text annotation on the page first").clicked() {
@@ -194,6 +209,28 @@ impl App {
                         }
                     }
                 });
+            }
+            let outline = match a.level {
+                _ if matches!(a.geometry, Geometry::Polygon { .. }) => None,
+                Level::Region => assist::outline_lines(&page, a, 3.0).map(|p| (p, "Outline its lines (polygon)", "Its lines have different lengths: a polygon with a step for each line follows them instead of a box with empty corners")),
+                Level::Line | Level::Word => assist::outline_chars(&page, a, 1.0).map(|p| (p, "Outline its character boxes (polygon)", "Its characters have different sizes: a polygon with a step for each character follows them instead of a box with empty corners")),
+                _ => None,
+            };
+            {
+                if let Some((poly, name, tip)) = outline {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Shape").color(MUTED));
+                        if ui.button(name).on_hover_text(tip).clicked() {
+                            let id = a.id.clone();
+                            self.op(move |p, _, _, _| {
+                                if let Some(x) = p.get_mut(&id) {
+                                    x.geometry = poly;
+                                }
+                            });
+                            self.flash("The shape now outlines what it holds (Ctrl+Z undoes)", &ctx);
+                        }
+                    });
+                }
             }
             if a.level == Level::Region && page.annotations.iter().any(|l| l.level == Level::Line && l.parent.as_deref() == Some(a.id.as_str())) {
                 let has_ruby = page.annotations.iter().any(|l| l.parent.as_deref() == Some(a.id.as_str()) && assist::is_furigana(l));
@@ -386,8 +423,11 @@ impl App {
         ui.checkbox(&mut cfg.quick.confirm_inferred_individually, "Inferred values must be confirmed one by one (otherwise approving accepts them together)");
         ui.checkbox(&mut cfg.quick.allow_batch_metadata, "Allow batch metadata decisions");
         ui.horizontal(|ui| {
-            ui.label("Zoom margin around the reviewed text");
-            ui.add(egui::Slider::new(&mut cfg.quick.zoom_margin, 0.05..=1.5));
+            ui.label("In Review Mode the reviewed box fills");
+            let mut pct = cfg.quick.zoom_fill * 100.0;
+            if ui.add(egui::Slider::new(&mut pct, 20.0..=95.0).suffix("% of the view").max_decimals(0)).changed() {
+                cfg.quick.zoom_fill = pct / 100.0;
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Low model confidence below");
@@ -498,6 +538,29 @@ impl App {
         // one label that sits among nearby lines: take the suggested group around it
         let single_suggested = sel.len() == 1 && self.region_suggestions().iter().any(|s| s.lines.contains(&sel[0]));
         if !sel.is_empty() && !single_suggested {
+            // lines spread out across the page: a box around them would cover other labels, so
+            // they are linked as one text instead
+            let all_text = sel.len() >= 2 && sel.iter().all(|id| self.ann(id).is_some_and(|a| matches!(a.level, Level::Line | Level::Word)));
+            if all_text {
+                if let Some(page) = self.cur() {
+                    let pts: Vec<P> = sel.iter().filter_map(|id| page.get(id)).flat_map(|a| a.geometry.outline()).collect();
+                    let (lo, hi) = geom::bounds(&pts);
+                    let covers = page.annotations.iter().any(|a| {
+                        if sel.contains(&a.id) || !matches!(a.level, Level::Line | Level::Word | Level::Region) || sel.iter().any(|s| a.parent.as_deref() == Some(s.as_str())) {
+                            return false;
+                        }
+                        let (c0, c1) = a.geometry.bounds();
+                        let c = [(c0[0] + c1[0]) / 2.0, (c0[1] + c1[1]) / 2.0];
+                        c[0] > lo[0] && c[0] < hi[0] && c[1] > lo[1] && c[1] < hi[1]
+                    });
+                    if covers {
+                        let ids = sel.clone();
+                        let n = self.op(move |p, _, _, _| crate::assist::link_lines(p, &ids)).unwrap_or(0);
+                        self.flash(format!("A region around these {} lines would cover other text, so they are linked as one text instead (dotted line; Ctrl+Z undoes)", n + 1), ctx);
+                        return;
+                    }
+                }
+            }
             let res = self.op(|p, cfg, user, now| crate::assist::group_into(p, &sel, cfg, user, now));
             match res.flatten() {
                 Some((id, level, n)) => {
@@ -598,5 +661,57 @@ impl App {
         }
         self.commit();
         self.flash(if n == 0 { "No rectangular quadrilaterals to convert".to_string() } else { format!("{n} quadrilateral(s) converted to boxes") }, ctx);
+    }
+}
+
+impl App {
+    /// The panel tool: the dragged area, minus the panels it touches and the boxes selected
+    /// before, becomes a new panel (its largest piece).
+    pub fn panel_from_area(&mut self, lo: P, hi: P, ctx: &egui::Context) {
+        let base = Geometry::Box { x: geom::r2(lo[0]), y: geom::r2(lo[1]), w: geom::r2(hi[0] - lo[0]), h: geom::r2(hi[1] - lo[1]), rotation_deg: 0.0 };
+        let Some(page) = self.cur() else { return };
+        let touches = |a: &Annotation| {
+            let (a0, a1) = a.geometry.bounds();
+            a0[0] < hi[0] && a1[0] > lo[0] && a0[1] < hi[1] && a1[1] > lo[1]
+        };
+        // a panel lying wholly inside the area would leave a hole, which a panel can't have
+        let within = |a: &Annotation| {
+            let (a0, a1) = a.geometry.bounds();
+            a0[0] > lo[0] && a1[0] < hi[0] && a0[1] > lo[1] && a1[1] < hi[1]
+        };
+        let enclosed = page.annotations.iter().filter(|a| a.level == Level::Panel && within(a)).count();
+        let cuts: Vec<Geometry> = page.annotations.iter().filter(|a| ((a.level == Level::Panel && touches(a)) || self.selection.contains(&a.id)) && !within(a)).map(|a| a.geometry.clone()).collect();
+        let n = cuts.len();
+        let Some(shape) = assist::carve(&base, &cuts) else {
+            self.error("Nothing is left of this area once the panels it touches are taken out.");
+            return;
+        };
+        let keep = (self.draw_level, self.draw_class.take());
+        self.draw_level = Level::Panel;
+        let id = self.new_annotation(shape);
+        (self.draw_level, self.draw_class) = keep;
+        if let Some(id) = id {
+            self.selection = vec![id];
+            let inside = if enclosed > 0 { format!("; {enclosed} panel(s) wholly inside the area were left in it (a panel can't have holes)") } else { String::new() };
+            self.flash(if n == 0 { format!("Panel added{inside}") } else { format!("Panel added, without the {n} shape(s) it touched{inside}; click a box to take it out too (Ctrl+Z undoes)") }, ctx);
+        }
+    }
+
+    /// Take box `cut` out of panel `panel` (one undo step).
+    pub fn cut_from_panel(&mut self, panel: &str, cut: &str, ctx: &egui::Context) {
+        let (Some(p), Some(c)) = (self.ann(panel).cloned(), self.ann(cut).cloned()) else { return };
+        match assist::carve(&p.geometry, std::slice::from_ref(&c.geometry)) {
+            Some(g) if g != p.geometry => {
+                let id = panel.to_string();
+                self.op(move |pg, _, _, _| {
+                    if let Some(x) = pg.get_mut(&id) {
+                        x.geometry = g;
+                    }
+                });
+                self.flash(format!("{} taken out of the panel (Ctrl+Z undoes)", c.level.name()), ctx);
+            }
+            Some(_) => self.flash("That box does not overlap the panel", ctx),
+            None => self.error("Nothing would be left of the panel."),
+        }
     }
 }

@@ -572,7 +572,8 @@ impl App {
                 }
             }
         });
-        if ui.button("Read again with AI (flattened)").clicked() {
+        let text_sel = self.selection.iter().any(|id| self.ann(id).is_some_and(|a| a.level.is_text()));
+        if ui.add_enabled(text_sel, egui::Button::new(format!("Read the text again (AI)   {}", self.settings.shortcut("reread")))).on_hover_text("The model reads the label again, straightened first if it is slanted or distorted. With charspot its character boxes are redone too; a new reading replaces the model's own untouched one, otherwise it is added as an alternative.").clicked() {
             self.reread_selected();
             ui.close();
         }
@@ -655,7 +656,7 @@ impl App {
 
         // the mask tools own the pointer on the label being masked
         let press = ui.input(|i| i.pointer.press_origin()).map(|p| xf.i(p));
-        let brush = !space && self.draft.is_empty() && self.mask_input(ui, &resp, cur.map(clamp), press);
+        let brush = !space && self.draft.is_empty() && (self.loose_input(ui, &resp, cur.map(clamp)) || self.mask_input(ui, &resp, cur.map(clamp), press));
         if resp.drag_started_by(PointerButton::Primary) && !space && self.tool != Tool::Pan && !brush {
             let start = ui.input(|i| i.pointer.press_origin()).map(|p| xf.i(p)).or(cur).unwrap_or([0.0, 0.0]);
             self.drag = Drag::None;
@@ -706,7 +707,7 @@ impl App {
                             Drag::Marquee { start }
                         }
                     },
-                    Tool::Box | Tool::AiRegion => Drag::NewShape { start: clamp(start) },
+                    Tool::Box | Tool::AiRegion | Tool::PanelCut => Drag::NewShape { start: clamp(start) },
                     Tool::Quad if self.draft.is_empty() => Drag::NewShape { start: clamp(start) },
                     // away from the label being masked, dragging moves the view
                     Tool::Mask => Drag::Pan,
@@ -801,6 +802,9 @@ impl App {
                                 Tool::AiRegion => {
                                     self.read_drawn_region(lo, hi, &ctx);
                                 }
+                                Tool::PanelCut => {
+                                    self.panel_from_area(lo, hi, &ctx);
+                                }
                                 _ => {}
                             }
                         }
@@ -838,6 +842,15 @@ impl App {
             if let Some(c) = cur {
                 let inside = c[0] >= 0.0 && c[1] >= 0.0 && c[0] <= iw && c[1] <= ih;
                 match self.tool {
+                    // a click on a box takes it out of the selected panel; else it selects
+                    Tool::PanelCut => {
+                        let hit = self.hit_test(c, tol);
+                        let panel = self.selection.first().filter(|id| self.ann(id).is_some_and(|a| a.level == Level::Panel)).cloned();
+                        match (panel, hit) {
+                            (Some(p), Some(h)) if h != p => self.cut_from_panel(&p, &h, &ctx),
+                            (_, h) => self.selection = h.into_iter().collect(),
+                        }
+                    }
                     Tool::Select | Tool::Box | Tool::AiRegion => {
                         let hit = self.hit_test(c, tol);
                         if alt {
@@ -977,6 +990,7 @@ impl App {
                 }
                 let hover = resp.hover_pos();
                 self.draw_masks(&ctx, &painter, img_rect, iw, hover);
+                self.draw_loose(&ctx, &painter, img_rect);
             }
             None => {
                 painter.rect_filled(img_rect, 0.0, Color32::from_rgb(50, 52, 60));
@@ -1106,15 +1120,55 @@ impl App {
                 painter.galley(r.min + vec2(14.0, 1.0), galley, Color32::WHITE);
             }
 
+            // lines linked as one text: a dotted path from each to the next
+            {
+                let teal = Color32::from_rgb(64, 200, 180);
+                let at: HashMap<&str, Rect> = anns.iter().map(|(a, r)| (a.id.as_str(), *r)).collect();
+                for (a, sr) in &anns {
+                    for rel in a.relations.iter().filter(|r| r.kind == crate::assist::CONTINUES) {
+                        if let Some(t) = at.get(rel.target.as_str()) {
+                            painter.extend(egui::Shape::dashed_line(&[sr.center(), t.center()], Stroke::new(2.0, teal), 5.0, 4.0));
+                            painter.circle_filled(t.center(), 3.5, teal);
+                        }
+                    }
+                }
+            }
+
+            // each line's text beside it, to compare with the picture at a glance
+            if self.settings.text_beside {
+                let lines: Vec<Rect> = anns.iter().filter(|(a, _)| matches!(a.level, Level::Line | Level::Word)).map(|(_, r)| *r).collect();
+                for (a, sr) in &anns {
+                    if !matches!(a.level, Level::Line | Level::Word) || a.text().trim().is_empty() {
+                        continue;
+                    }
+                    let sel = self.selection.contains(&a.id);
+                    // a crowded page: only the selection; and never lines too small to read
+                    if (crowded && !sel) || sr.width().min(sr.height()) < 8.0 {
+                        continue;
+                    }
+                    if (sel && !rv_active) || (!sel && focus.as_ref().is_some_and(|f| !f.contains(&a.id))) {
+                        continue;
+                    }
+                    let vertical = a.transcription.as_ref().is_some_and(|t| matches!(t.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr));
+                    let glyphs = beside_glyphs(page, a, &|p| xf.s(p));
+                    draw_text_beside(&painter, *sr, &glyphs, vertical, &lines);
+                }
+            }
+
             // reading order: numbers, and arrows for the group being edited or selected
-            if self.show_order && self.review.as_ref().is_none_or(|r| r.other_borders) {
-                let group: Option<Option<String>> = if self.tool == Tool::Order {
+            let order_review = self.review_pass() == Some(crate::assist::Pass::ReadingOrder);
+            if self.show_order && (self.review.as_ref().is_none_or(|r| r.other_borders) || order_review) {
+                let group: Option<Option<String>> = if order_review {
+                    self.review_item().map(|i| i.annotation_id)
+                } else if self.tool == Tool::Order {
                     self.order_parent.clone()
                 } else {
                     self.selection.first().and_then(|id| page.get(id)).map(|a| a.parent.clone())
                 };
+                // reviewing the order: only the parent's children are numbered
+                let order_focus = if order_review { focus.clone() } else { None };
                 let mut by_group: BTreeMap<(Option<&str>, Level), Vec<(&Annotation, Rect)>> = BTreeMap::new();
-                for (a, sr) in anns.iter().filter(|(a, _)| a.reading_order.is_some()) {
+                for (a, sr) in anns.iter().filter(|(a, _)| a.reading_order.is_some() && order_focus.as_ref().is_none_or(|f| f.contains(&a.id))) {
                     by_group.entry((a.parent.as_deref(), a.level)).or_default().push((a, *sr));
                 }
                 for ((parent, _), mut items) in by_group {
@@ -1266,7 +1320,9 @@ impl App {
         }
 
         // handles
-        if self.selection.len() == 1 && self.review.as_ref().is_none_or(|r| r.geometry_edit) {
+        // in review, wherever shapes can be edited (box passes): the handles show, the round one
+        // turns the box
+        if self.selection.len() == 1 && (self.review.as_ref().is_none_or(|r| r.geometry_edit) || self.review_edits()) {
             if let Some(a) = self.primary().cloned() {
                 let col = ann_color(&cfg, &a);
                 let hs = self.handles(&a, xf.zoom);
@@ -1372,6 +1428,7 @@ impl App {
                 Some(k) => format!("Link “{k}”: click the target"),
             },
             Tool::AiRegion => "AI: drag around a text region; charspot reads its lines and characters".to_string(),
+            Tool::PanelCut => "Panel cut: drag an area (the panels it touches are taken out); click a box to take it out of the selected panel".to_string(),
             Tool::Mask => format!("Mask: {} · {}", self.masks.sub.name(), crate::masks::role_name(&self.masks.role)),
             _ => {
                 let class = self.draw_class.as_ref().and_then(|c| cfg.class(c)).map(|c| format!(" · {}", c.name)).unwrap_or_default();
@@ -1395,5 +1452,85 @@ impl App {
         self.view.offset = about - (about - self.view.offset) * f;
         self.view.zoom = new_zoom;
         self.view.fitted = false;
+    }
+}
+
+/// The vertical form of a character when a column is drawn upright (brackets, dashes, dots).
+fn vertical_form(c: char) -> char {
+    match c {
+        'ー' | '—' | '―' | '－' => '︱',
+        '…' => '︙',
+        '‥' => '︰',
+        '、' => '︑',
+        '。' => '︒',
+        '「' => '﹁',
+        '」' => '﹂',
+        '『' => '﹃',
+        '』' => '﹄',
+        '（' | '(' => '︵',
+        '）' | ')' => '︶',
+        '〜' | '～' => '≀',
+        _ => c,
+    }
+}
+
+/// Each character of a line with the screen point of its own glyph: the line's character boxes
+/// when they match its text, else the cells proposed from the line's shape.
+fn beside_glyphs(page: &PageFile, a: &Annotation, to: &dyn Fn(P) -> Pos2) -> Vec<(String, Pos2)> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let centre = |q: &[P]| to([q.iter().map(|p| p[0]).sum::<f64>() / q.len() as f64, q.iter().map(|p| p[1]).sum::<f64>() / q.len() as f64]);
+    let text: Vec<&str> = a.text().graphemes(true).filter(|g| !g.trim().is_empty()).collect();
+    let mut kids: Vec<&Annotation> = page.annotations.iter().filter(|c| c.level == Level::Char && c.parent.as_deref() == Some(a.id.as_str())).collect();
+    kids.sort_by_cached_key(|c| crate::assist::reading_key(page, c));
+    if !kids.is_empty() && kids.len() == text.len() {
+        return kids.iter().zip(&text).map(|(c, g)| (g.to_string(), centre(&c.geometry.outline()))).collect();
+    }
+    let (cells, _) = crate::assist::propose_chars(a, page, &CharPolicy { skip_spaces: true, skip_punctuation: false, proportional_latin: true, monospace: a.attributes.contains("monospace") });
+    cells.iter().map(|c| (c.text.clone(), centre(&c.quad))).collect()
+}
+
+/// A line's text beside its box on the screen, each character level with its glyph: in the gap
+/// left of a vertical line (or right, if that gap is wider), above a horizontal one (or below).
+/// The size fits the gap, so the neighbouring line stays visible; too narrow a gap shows nothing.
+fn draw_text_beside(painter: &egui::Painter, r: Rect, glyphs: &[(String, Pos2)], vertical: bool, lines: &[Rect]) {
+    if glyphs.is_empty() {
+        return;
+    }
+    let blue = Color32::from_rgb(20, 40, 160);
+    let back = Color32::from_rgba_unmultiplied(255, 255, 255, 215);
+    // the free room on each side, up to the next line that runs alongside
+    let others = lines.iter().filter(|o| **o != r);
+    let (before, after) = if vertical {
+        let along = |o: &&Rect| o.top() < r.bottom() && o.bottom() > r.top();
+        let left = others.clone().filter(along).filter(|o| o.right() <= r.left() + 2.0).map(|o| r.left() - o.right()).fold(r.width() * 1.2, f32::min);
+        let right = others.filter(along).filter(|o| o.left() >= r.right() - 2.0).map(|o| o.left() - r.right()).fold(r.width() * 1.2, f32::min);
+        (left, right)
+    } else {
+        let along = |o: &&Rect| o.left() < r.right() && o.right() > r.left();
+        let up = others.clone().filter(along).filter(|o| o.bottom() <= r.top() + 2.0).map(|o| r.top() - o.bottom()).fold(r.height() * 1.2, f32::min);
+        let down = others.filter(along).filter(|o| o.top() >= r.bottom() - 2.0).map(|o| o.top() - r.bottom()).fold(r.height() * 1.2, f32::min);
+        (up, down)
+    };
+    let first = before >= after * 0.7;
+    let gap = if first { before } else { after };
+    let thick = if vertical { r.width() } else { r.height() };
+    // the spacing of the glyphs along the line caps the size too
+    let pitch = glyphs.windows(2).map(|w| if vertical { (w[1].1.y - w[0].1.y).abs() } else { (w[1].1.x - w[0].1.x).abs() }).filter(|d| *d > 0.5).fold(f32::INFINITY, f32::min);
+    let size = (thick * 0.85).min(gap * 0.85).min(if pitch.is_finite() { pitch * 0.95 } else { f32::INFINITY }).min(40.0);
+    if size < 7.0 {
+        return;
+    }
+    let offset = gap.min(size * 1.1) / 2.0 + 1.0;
+    for (g, at) in glyphs {
+        let p = if vertical {
+            pos2(if first { r.left() - offset } else { r.right() + offset }, at.y)
+        } else {
+            pos2(at.x, if first { r.top() - offset } else { r.bottom() + offset })
+        };
+        let shown: String = if vertical { g.chars().map(vertical_form).collect() } else { g.clone() };
+        let gal = painter.layout_no_wrap(shown, FontId::proportional(size), blue);
+        let rect = Rect::from_center_size(p, gal.size());
+        painter.rect_filled(rect.expand(1.0), 2.0, back);
+        painter.galley(rect.min, gal, blue);
     }
 }

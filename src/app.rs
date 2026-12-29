@@ -28,6 +28,7 @@ mod find;
 mod mask_edit;
 mod model_masks;
 mod pipeline;
+mod paint_first;
 mod sheet;
 mod ruby_ui;
 pub mod models_window;
@@ -71,6 +72,9 @@ pub enum Tool {
     AiRegion,
     /// Paint instance masks on the selected label.
     Mask,
+    /// Drag an area: a panel of that area minus the panels it touches; a click on a box then
+    /// takes that box out of the selected panel.
+    PanelCut,
 }
 
 /// Which name tags are drawn on the page.
@@ -111,13 +115,14 @@ pub enum PageFilter {
 }
 
 /// Actions that can have a keyboard shortcut.
-pub const ACTIONS: [(&str, &str, &str); 48] = [
+pub const ACTIONS: [(&str, &str, &str); 51] = [
     ("review_mode", "Enter or leave Review Mode", "F6"),
     ("review_approve", "Review: approve and next", "Enter"),
     ("review_next", "Review: next annotation", "ArrowDown"),
     ("review_prev", "Review: previous annotation", "ArrowUp"),
     ("review_edit", "Review: edit the transcription", "E"),
     ("review_overlay", "Review: transcription overlay", "T"),
+    ("review_take_line", "Review: a character takes its line's reading", "L"),
     ("review_borders", "Review: annotation border", "B"),
     ("review_view", "Review: focus / context view", "Space"),
     ("review_page", "Review: whole page view", "P"),
@@ -125,6 +130,7 @@ pub const ACTIONS: [(&str, &str, &str); 48] = [
     ("review_chars", "Review: propose / accept character boxes", "C"),
     ("review_geometry", "Review: edit the shape", "G"),
     ("review_meta", "Review: all fields", "M"),
+    ("text_beside", "Show each line's text beside it on the page", "Shift+T"),
     ("tighten", "Fit the selected shape to its text (grow or shrink)", "Ctrl+T"),
     ("propose_chars", "Propose / accept character boxes", "C"),
     ("make_regions", "Group nearby lines into a text region", "Ctrl+G"),
@@ -137,6 +143,7 @@ pub const ACTIONS: [(&str, &str, &str); 48] = [
     ("tool_link", "Link to parent tool", "K"),
     ("tool_ai_region", "AI on a region tool", "R"),
     ("tool_mask", "Mask tool (paint instance masks)", "W"),
+    ("tool_panel_cut", "Panel from an area, minus the panels it touches", "U"),
     ("next_page", "Next page", "D"),
     ("prev_page", "Previous page", "A"),
     ("next_work", "Next item needing work", "N"),
@@ -174,6 +181,9 @@ pub struct Settings {
     /// Review mode switches the window to full screen.
     #[serde(default = "yes")]
     pub review_fullscreen: bool,
+    /// Each line's text is drawn beside it on the page, for comparing at a glance.
+    #[serde(default = "yes")]
+    pub text_beside: bool,
     /// The passes of Review Mode and their order options.
     #[serde(default)]
     pub workflow: crate::assist::Workflow,
@@ -225,7 +235,7 @@ fn default_autosave() -> u32 {
 impl Default for Settings {
     fn default() -> Self {
         let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "annotator".into());
-        Settings { user: util::slug(&user), recent: Vec::new(), autosave_secs: 20, shortcuts: BTreeMap::new(), review_fullscreen: true, workflow: Default::default(), git_commit_reviewed: true, models: Default::default(), pipeline: Default::default() }
+        Settings { user: util::slug(&user), recent: Vec::new(), autosave_secs: 20, shortcuts: BTreeMap::new(), review_fullscreen: true, text_beside: true, workflow: Default::default(), git_commit_reviewed: true, models: Default::default(), pipeline: Default::default() }
     }
 }
 
@@ -383,6 +393,7 @@ pub struct App {
     /// Instance mask editing (Mask tab and the Masks review pass).
     pub masks: mask_edit::MaskUi,
     pub model_masks: model_masks::ModelMasks,
+    pub loose: paint_first::Loose,
     pub pipeline: pipeline::Pipeline,
     pub sheet: sheet::SheetUi,
     pub message: Option<(String, f64, bool)>,
@@ -518,6 +529,7 @@ impl App {
             masks: Default::default(),
             model_masks: Default::default(),
             pipeline: Default::default(),
+            loose: Default::default(),
             sheet: Default::default(),
             message: None,
             dialogs: Dialogs::default(),
@@ -756,6 +768,8 @@ impl App {
                 }
             }
         }
+        // what a parent now says flows down to what nobody set by hand
+        crate::assist::inherit(page, &user, &now);
         let id = page.page_id.clone();
         let snapshot = page.clone();
         store.dirty.insert(id);
@@ -776,6 +790,7 @@ impl App {
         let cfg = self.cfg();
         let before = self.cur()?.clone();
         let r = f(self.cur_mut()?, &cfg, &user, &now);
+        crate::assist::inherit(self.cur_mut()?, &user, &now);
         let after = self.cur()?.clone();
         if after != before {
             self.undo.push(before);
@@ -802,6 +817,7 @@ impl App {
         let page = s.pages.get_mut(idx)?;
         let before = page.clone();
         let r = f(page, &cfg, &user, &now);
+        crate::assist::inherit(page, &user, &now);
         if *page != before {
             s.dirty.insert(before.page_id.clone());
             self.undo.push(before);
@@ -959,6 +975,7 @@ impl App {
                         self.commit();
                     }
                     let cfg = self.cfg();
+                    let self_user = self.user();
                     // boxes the model drew are fitted to the ink as they arrive
                     let fit_img = if self.settings.pipeline.fit && run.predictions.iter().any(|p| matches!(p.level, Some(Level::Char) | Some(Level::Line))) { self.page_image(&page_id) } else { None };
                     let Some(s) = self.store.as_mut() else { continue };
@@ -988,6 +1005,7 @@ impl App {
                         self.show_text_mask = true;
                     }
                     let res = ai::apply_run(&mut s.pages[i], run, &cfg);
+                    crate::assist::inherit(&mut s.pages[i], &self_user, &util::now());
                     if let Some(img) = &fit_img {
                         let added: Vec<String> = s.pages[i].inference_runs.last().map(|r| r.predictions.iter().filter(|p| p.status == PredictionStatus::Proposed && matches!(p.level, Some(Level::Char) | Some(Level::Line))).filter_map(|p| p.annotation_id.clone()).collect()).unwrap_or_default();
                         let n = crate::assist::fit_labels(&mut s.pages[i], img, &added);
@@ -1163,6 +1181,9 @@ impl App {
                 if !cfg.default_language.is_empty() {
                     crate::assist::set_check(&mut a, "language", CheckState::Inferred, user, now, "project default", false);
                 }
+                if !cfg.default_script.is_empty() {
+                    crate::assist::set_check(&mut a, "script", CheckState::Inferred, user, now, "project default", false);
+                }
                 crate::assist::set_check(&mut a, "direction", CheckState::Inferred, user, now, "box shape", false);
             }
             for g in ["geometry", "metadata"] {
@@ -1308,12 +1329,26 @@ impl App {
         let wlen = (geom::dist(q[0], q[1]) + geom::dist(q[3], q[2])) / 2.0;
         let hlen = (geom::dist(q[0], q[3]) + geom::dist(q[1], q[2])) / 2.0;
         let mid = |a: P, b: P| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-        let (qa, qb) = if wlen >= hlen {
+        let left_right = |q: [P; 4]| {
             let (m0, m1) = (mid(q[0], q[1]), mid(q[3], q[2]));
             ([q[0], m0, m1, q[3]], [m0, q[1], q[2], m1])
-        } else {
+        };
+        let top_bottom = |q: [P; 4]| {
             let (m0, m1) = (mid(q[0], q[3]), mid(q[1], q[2]));
             ([q[0], q[1], m1, m0], [m0, m1, q[2], q[3]])
+        };
+        // text splits into lines: rows for horizontal writing, columns for vertical (the first
+        // part of the text goes to the column read first); other labels across their long side
+        let mode = a.transcription.as_ref().filter(|_| a.level != Level::Char).map(|t| t.writing_mode);
+        let (qa, qb) = match mode {
+            Some(WritingMode::HorizontalTb) => top_bottom(q),
+            Some(WritingMode::VerticalRl) => {
+                let (l, r) = left_right(q);
+                (r, l)
+            }
+            Some(WritingMode::VerticalLr) => left_right(q),
+            _ if wlen >= hlen => left_right(q),
+            _ => top_bottom(q),
         };
         let text = a.text().to_string();
         let (ta, tb) = match text.split_once('\n') {
@@ -1470,6 +1505,10 @@ impl App {
         if ctx.egui_wants_keyboard_input() || self.store.is_none() {
             return;
         }
+        if self.shortcut(ctx, "text_beside") {
+            self.settings.text_beside = !self.settings.text_beside;
+            self.settings.save();
+        }
         if self.shortcut(ctx, "tighten") {
             self.tighten_selection(ctx);
         }
@@ -1540,6 +1579,7 @@ impl App {
             ("tool_link", Tool::Link),
             ("tool_ai_region", Tool::AiRegion),
             ("tool_mask", Tool::Mask),
+            ("tool_panel_cut", Tool::PanelCut),
         ];
         for (name, t) in tools {
             if self.shortcut(ctx, name) {

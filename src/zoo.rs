@@ -4,8 +4,7 @@
 //! | Model | Does | Runs from |
 //! |---|---|---|
 //! | deepghs/AnimeText_yolo | text blocks | its ONNX files; ncnn after conversion |
-//! | muscgab/manga-ocr-charspot-base | reads a text region crop: every character with its box and score, in reading order (lines follow from the boxes) | its ONNX file (processor only; `model.onnx` or `model_fast.onnx`) |
-//! | mayocream/koharu-text-sam-ts-l | which pixels are text | ONNX made by the converter; ncnn after conversion |
+//! | muscgab/manga-ocr-charspot-v2-{base,small,tiny,nano} | reads a text region crop: every character with its box and score, in reading order (lines follow from the boxes) | its ONNX file (processor only; `model.onnx` or `model_fast.onnx`) |
 //! | JustANormalTinkerer/hayai-yolo26m-segmentation-better | text, sound effects, balloons and panels, each with its pixel mask (instance masks) | its ONNX file; ncnn after conversion |
 //! | muscgab/modernbert-large-japanese-manga-char | checks transcriptions (text only, see `textcheck`) | ONNX made by the converter (processor) |
 //!
@@ -17,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Backend, Engine, ModelFiles, RuntimePaths, Tensor};
+use crate::engine::{Backend, Engine, ModelFiles, RuntimePaths};
 use crate::geom::P;
 use crate::ocr::{Artifact, ModelRef};
 
@@ -26,7 +25,6 @@ use crate::ocr::{Artifact, ModelRef};
 pub enum ZooId {
     AnimeText,
     Charspot,
-    KoharuTextMask,
     HayaiSeg,
     HayaiSegL,
     BiRefNet,
@@ -34,7 +32,14 @@ pub enum ZooId {
 }
 
 impl ZooId {
-    pub const ALL: [ZooId; 7] = [ZooId::AnimeText, ZooId::Charspot, ZooId::HayaiSegL, ZooId::HayaiSeg, ZooId::BiRefNet, ZooId::KoharuTextMask, ZooId::ModernBertChar];
+    pub const ALL: [ZooId; 6] = [ZooId::AnimeText, ZooId::Charspot, ZooId::HayaiSegL, ZooId::HayaiSeg, ZooId::BiRefNet, ZooId::ModernBertChar];
+    /// The repository on this computer's settings (charspot: the chosen size).
+    pub fn repo_for(self, o: &Options) -> String {
+        match self {
+            ZooId::Charspot => format!("muscgab/manga-ocr-charspot-v2-{}", o.charspot_size),
+            _ => self.repo().to_string(),
+        }
+    }
     /// One of the two Hayai segmentation models.
     pub fn is_hayai(self) -> bool {
         matches!(self, ZooId::HayaiSeg | ZooId::HayaiSegL)
@@ -46,8 +51,7 @@ impl ZooId {
     pub fn key(self) -> &'static str {
         match self {
             ZooId::AnimeText => "animetext_yolo",
-            ZooId::Charspot => "manga_ocr_charspot_base",
-            ZooId::KoharuTextMask => "koharu_text_sam_ts_l",
+            ZooId::Charspot => "manga_ocr_charspot_v2",
             ZooId::HayaiSeg => "hayai_yolo26m_seg_better",
             ZooId::HayaiSegL => "hayai_yolo26l_seg",
             ZooId::BiRefNet => "manga_text_mask_birefnet",
@@ -57,8 +61,7 @@ impl ZooId {
     pub fn repo(self) -> &'static str {
         match self {
             ZooId::AnimeText => "deepghs/AnimeText_yolo",
-            ZooId::Charspot => "muscgab/manga-ocr-charspot-base",
-            ZooId::KoharuTextMask => "mayocream/koharu-text-sam-ts-l",
+            ZooId::Charspot => "muscgab/manga-ocr-charspot-v2-base",
             ZooId::HayaiSeg => "JustANormalTinkerer/hayai-yolo26m-segmentation-better",
             ZooId::HayaiSegL => "JustANormalTinkerer/hayai-yolo26l-segmentation",
             ZooId::BiRefNet => "muscgab/manga-text-mask-birefnet",
@@ -68,8 +71,7 @@ impl ZooId {
     pub fn name(self) -> &'static str {
         match self {
             ZooId::AnimeText => "AnimeText YOLO",
-            ZooId::Charspot => "Manga OCR charspot (base)",
-            ZooId::KoharuTextMask => "Koharu text masks (SAM-TS-L)",
+            ZooId::Charspot => "Manga OCR charspot v2",
             ZooId::HayaiSeg => "Hayai segmentation (YOLO26m)",
             ZooId::HayaiSegL => "Hayai segmentation (YOLO26l)",
             ZooId::BiRefNet => "Text masks (BiRefNet, glyph)",
@@ -79,8 +81,7 @@ impl ZooId {
     pub fn does(self) -> &'static str {
         match self {
             ZooId::AnimeText => "Finds text blocks on a page.",
-            ZooId::Charspot => "Reads each text region: its lines, every character with its own box and score, in reading order. Japanese. The main reader.",
-            ZooId::KoharuTextMask => "Marks which pixels of a page are text (masks for occlusion, ink and cleaning).",
+            ZooId::Charspot => "Reads each text region: its lines, every character with its own box and score, in reading order. Japanese. The main reader; four sizes.",
             ZooId::HayaiSeg => "Finds panels, balloons, text regions and sound effects on a page. Medium size, trained on real and synthetic pages (24k).",
             ZooId::HayaiSegL => "Finds panels, balloons, text regions and sound effects on a page. Large size (28M parameters), trained on Manga109-s; better boxes on its own benchmark, a bit slower.",
             ZooId::BiRefNet => "Marks the text pixels of each text label, looking at a picture of the text boxes alone (everything else white): the instance masks, done last.",
@@ -91,7 +92,6 @@ impl ZooId {
         match self {
             ZooId::AnimeText => "GPL-3.0",
             ZooId::Charspot => "Apache-2.0",
-            ZooId::KoharuTextMask => "Apache-2.0",
             ZooId::HayaiSeg => "other (model card); exported with Ultralytics, AGPL-3.0",
             ZooId::HayaiSegL => "AGPL-3.0 (model card)",
             ZooId::BiRefNet => "DINOv3 licence (see its LICENSE.md)",
@@ -103,7 +103,6 @@ impl ZooId {
         match self {
             ZooId::AnimeText => &[C::RegionDetection],
             ZooId::Charspot => &[C::CharDetection, C::Recognition, C::LineDetection],
-            ZooId::KoharuTextMask => &[C::TextMask],
             ZooId::HayaiSeg | ZooId::HayaiSegL => &[C::RegionDetection, C::ContainerDetection, C::PanelDetection],
             ZooId::BiRefNet => &[C::TextMask],
             ZooId::ModernBertChar => &[C::TextCheck],
@@ -111,7 +110,7 @@ impl ZooId {
     }
     /// Comes as PyTorch weights only: needs the converter before it can run.
     pub fn needs_export(self) -> bool {
-        matches!(self, ZooId::KoharuTextMask | ZooId::ModernBertChar | ZooId::BiRefNet)
+        matches!(self, ZooId::ModernBertChar | ZooId::BiRefNet)
     }
     /// ncnn can run it after conversion (charspot keeps box decoding and reading order inside
     /// its ONNX graph, which ncnn can't express).
@@ -139,7 +138,6 @@ impl ZooId {
         match self {
             ZooId::AnimeText => 600,
             ZooId::Charspot => 700,
-            ZooId::KoharuTextMask => 3600,
             ZooId::HayaiSeg => 1200,
             ZooId::HayaiSegL => 2000,
             ZooId::BiRefNet => 1600,
@@ -190,6 +188,9 @@ pub struct Options {
     /// Which of charspot's ONNX files runs (`fp32` or `fast`).
     #[serde(default = "default_charspot")]
     pub charspot_variant: String,
+    /// Which size of charspot v2 (`base`, `small`, `tiny`, `nano`).
+    #[serde(default = "default_charspot_size")]
+    pub charspot_size: String,
     /// The advanced settings of each model (Models window → Advanced settings).
     #[serde(default)]
     pub tune: Tuning,
@@ -221,8 +222,6 @@ pub struct Tuning {
     pub ppocr_lm_weight: f64,
     /// PP-OCR: readings kept at each step of the beam search.
     pub ppocr_beam: usize,
-    /// Koharu text masks: probability above which a pixel is text.
-    pub textmask_threshold: f32,
     /// BiRefNet text masks: probability above which a pixel is text.
     pub birefnet_threshold: f32,
     /// Text check: a character is doubtful below this likelihood (hidden) ...
@@ -248,7 +247,6 @@ impl Default for Tuning {
             ppocr_lm: true,
             ppocr_lm_weight: 0.35,
             ppocr_beam: 10,
-            textmask_threshold: 0.5,
             birefnet_threshold: 0.5,
             check_doubt: crate::textcheck::DOUBT_BELOW,
             check_ratio: crate::textcheck::SUGGEST_RATIO,
@@ -274,7 +272,6 @@ impl Tuning {
                 self.charspot_min_score = d.charspot_min_score;
                 self.charspot_line_gap = d.charspot_line_gap;
             }
-            Some(ZooId::KoharuTextMask) => self.textmask_threshold = d.textmask_threshold,
             Some(ZooId::BiRefNet) => self.birefnet_threshold = d.birefnet_threshold,
             Some(ZooId::ModernBertChar) => {
                 self.check_doubt = d.check_doubt;
@@ -301,9 +298,25 @@ fn default_charspot() -> String {
     "fp32".into()
 }
 
-/// The file of a charspot variant.
-pub fn charspot_file(v: &str) -> &'static str {
+/// The file of a charspot variant (nano has only the standard one).
+pub fn charspot_file(size: &str, v: &str) -> &'static str {
+    if size == "nano" {
+        return "model.onnx";
+    }
     CHARSPOT_VARIANTS.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or("model.onnx")
+}
+
+/// The sizes of charspot v2 (repository `muscgab/manga-ocr-charspot-v2-<size>`), with their
+/// model card's exact match on its Read and Hard benchmarks.
+pub const CHARSPOT_SIZES: [(&str, &str); 4] = [
+    ("base", "base: most accurate (47M; 96.7% / 93.8% exact)"),
+    ("small", "small (10M; 95.9% / 91.8%)"),
+    ("tiny", "tiny (5M; 95.4% / 90.8%)"),
+    ("nano", "nano: fastest (2M; 93.1% / 87.1%)"),
+];
+
+fn default_charspot_size() -> String {
+    "base".into()
 }
 
 fn default_hayai() -> f32 {
@@ -326,7 +339,7 @@ fn default_variant() -> String {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { anime_variant: default_variant(), backends: BTreeMap::new(), gpu: 0, ort_path: String::new(), ncnn_path: String::new(), anime_threshold: None, python_venv: default_venv(), hayai_threshold: default_hayai(), charspot_variant: default_charspot(), tune: Tuning::default() }
+        Options { anime_variant: default_variant(), backends: BTreeMap::new(), gpu: 0, ort_path: String::new(), ncnn_path: String::new(), anime_threshold: None, python_venv: default_venv(), hayai_threshold: default_hayai(), charspot_variant: default_charspot(), charspot_size: default_charspot_size(), tune: Tuning::default() }
     }
 }
 
@@ -345,8 +358,7 @@ impl Options {
     pub fn variant(&self, id: ZooId) -> String {
         match id {
             ZooId::AnimeText => format!("yolo12{}_animetext", self.anime_variant),
-            ZooId::KoharuTextMask => "r1024".into(),
-            ZooId::Charspot => self.charspot_variant.clone(),
+            ZooId::Charspot => format!("{}-{}", self.charspot_size, self.charspot_variant),
             ZooId::HayaiSeg | ZooId::HayaiSegL => format!("r{HAYAI_SIDE}"),
             ZooId::BiRefNet => "glyph".into(),
             ZooId::ModernBertChar => "fp32".into(),
@@ -360,6 +372,8 @@ impl Options {
 #[derive(Clone, Debug)]
 pub struct Located {
     pub id: ZooId,
+    /// The repository it came from.
+    pub repo: String,
     pub snapshot: PathBuf,
     pub revision: String,
     /// Original files (role, path).
@@ -394,8 +408,7 @@ pub fn converted_dir(id: ZooId, revision: &str, o: &Options) -> PathBuf {
 pub fn needed(id: ZooId, o: &Options) -> Vec<(&'static str, String)> {
     match id {
         ZooId::AnimeText => vec![("weights", format!("{}/model.onnx", o.variant(id))), ("threshold", format!("{}/threshold.json", o.variant(id)))],
-        ZooId::Charspot => vec![("weights", charspot_file(&o.charspot_variant).into()), ("vocabulary", "vocab.json".into()), ("config", "config.json".into())],
-        ZooId::KoharuTextMask => vec![("weights", "model.safetensors".into()), ("config", "config.json".into())],
+        ZooId::Charspot => vec![("weights", charspot_file(&o.charspot_size, &o.charspot_variant).into()), ("vocabulary", "vocab.json".into()), ("config", "config.json".into())],
         ZooId::HayaiSeg | ZooId::HayaiSegL => vec![("weights", "model.onnx".into())],
         ZooId::BiRefNet => vec![("weights", "manga-text-mask-birefnet-glyph.safetensors".into()), ("config", "config.json".into()), ("code", "modeling.py".into())],
         ZooId::ModernBertChar => vec![("weights", "model.safetensors".into()), ("config", "config.json".into()), ("vocabulary", "vocab.txt".into()), ("rtd_head", "rtd_head.safetensors".into())],
@@ -404,9 +417,10 @@ pub fn needed(id: ZooId, o: &Options) -> Vec<(&'static str, String)> {
 
 pub fn locate(id: ZooId, o: &Options) -> Result<Located, String> {
     let need = needed(id, o);
-    let snaps = snapshots(id.repo());
+    let repo = id.repo_for(o);
+    let snaps = snapshots(&repo);
     if snaps.is_empty() {
-        return Err(format!("{} is not in the local Hugging Face cache: press Download in AI → Models… (or run `hf download {}`).", id.repo(), id.repo()));
+        return Err(format!("{} is not in the local Hugging Face cache: press Download in AI → Models… (or run `hf download {}`).", repo, repo));
     }
     for s in snaps {
         if !need.iter().all(|(_, f)| s.join(f).exists()) {
@@ -425,10 +439,10 @@ pub fn locate(id: ZooId, o: &Options) -> Result<Located, String> {
             files.ncnn = Some((p, b));
         }
         let sources = need.iter().map(|(r, f)| (r.to_string(), s.join(f))).collect();
-        return Ok(Located { id, snapshot: s, revision, sources, files, converted });
+        return Ok(Located { id, repo: id.repo_for(o), snapshot: s, revision, sources, files, converted });
     }
     let what = need.iter().map(|(_, f)| f.as_str()).collect::<Vec<_>>().join(", ");
-    Err(format!("{} is in the cache, but not with {what}.", id.repo()))
+    Err(format!("{repo} is in the cache, but not with {what}."))
 }
 
 /// The exact files a run used: originals plus the converted copy that ran.
@@ -461,9 +475,9 @@ pub fn model_ref(l: &Located, backend: Backend, runtime: &str) -> Result<ModelRe
         .unwrap_or_else(|| format!("rev {}", &l.revision[..l.revision.len().min(8)]));
     Ok(ModelRef {
         adapter: l.id.key().into(),
-        name: format!("{}{}", l.id.repo().rsplit('/').next().unwrap_or(""), if l.id.subdir().is_empty() { String::new() } else { format!("-{}", l.id.subdir().trim_end_matches('/')) }),
-        provider: format!("{} (Hugging Face)", l.id.repo().split('/').next().unwrap_or("")),
-        repo: l.id.repo().into(),
+        name: format!("{}{}", l.repo.rsplit('/').next().unwrap_or(""), if l.id.subdir().is_empty() { String::new() } else { format!("-{}", l.id.subdir().trim_end_matches('/')) }),
+        provider: format!("{} (Hugging Face)", l.repo.split('/').next().unwrap_or("")),
+        repo: l.repo.clone(),
         version,
         revision: l.revision.clone(),
         artifacts,
@@ -665,14 +679,14 @@ impl Charspot {
                 }
             }
         }
-        Ok(Charspot { engine, model, vocab, decode, variant: o.charspot_variant.clone(), min_score: o.tune.charspot_min_score, line_gap: o.tune.charspot_line_gap })
+        Ok(Charspot { engine, model, vocab, decode, variant: format!("{} ({})", o.charspot_size, charspot_file(&o.charspot_size, &o.charspot_variant)), min_score: o.tune.charspot_min_score, line_gap: o.tune.charspot_line_gap })
     }
 
     pub fn config(&self) -> BTreeMap<String, serde_json::Value> {
         let mut m = BTreeMap::new();
         m.insert("input".into(), "aspect kept, at most 256 cells of 16 px, bicubic, padded with the median border colour, raw 0-255 RGB".into());
         m.insert("decoding".into(), self.decode.clone().into());
-        m.insert("variant".into(), charspot_file(&self.variant).into());
+        m.insert("variant".into(), self.variant.clone().into());
         m.insert("min_char_score".into(), self.min_score.into());
         m.insert("lines".into(), format!("a new line starts where the next character jumps sideways by more than {} of a character, or goes back", self.line_gap).into());
         m
@@ -737,8 +751,32 @@ impl Charspot {
                 score: scores.data[k] as f64,
             });
         }
-        Ok(chars)
+        Ok(merge_marks(chars))
     }
+}
+
+/// charspot v2 returns a dakuten (゛) or handakuten (゜) as a character of its own right after
+/// its base, with the same box: put them back together (か + ゛ → が), keeping the mark spelled
+/// out where no single character exists.
+pub fn merge_marks(chars: Vec<SpotChar>) -> Vec<SpotChar> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut out: Vec<SpotChar> = Vec::with_capacity(chars.len());
+    for c in chars {
+        let combining = match c.text.as_str() {
+            "゛" | "\u{3099}" => Some('\u{3099}'),
+            "゜" | "\u{309A}" => Some('\u{309A}'),
+            _ => None,
+        };
+        if let (Some(m), Some(prev)) = (combining, out.last_mut()) {
+            let joined: String = format!("{}{m}", prev.text).nfc().collect();
+            prev.text = if joined.chars().count() == prev.text.chars().count() { joined } else { format!("{}{}", prev.text, c.text) };
+            prev.score = prev.score.min(c.score);
+            prev.bbox = [prev.bbox[0].min(c.bbox[0]), prev.bbox[1].min(c.bbox[1]), prev.bbox[2].max(c.bbox[2]), prev.bbox[3].max(c.bbox[3])];
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Split characters in reading order into lines: a new line starts where the next character
@@ -773,7 +811,14 @@ pub fn group_lines(chars: &[SpotChar], gap: f64) -> (bool, Vec<Vec<usize>>) {
         let side = if vertical { (cb[0] - ca[0]).abs() } else { (cb[1] - ca[1]).abs() };
         // going back up (vertical) or left (horizontal) also starts a line
         let back = if vertical { cb[1] < a[1] - size * 0.5 } else { cb[0] < a[0] - size * 0.5 };
-        if side > size * gap || back {
+        // characters set side by side within a vertical column (縦中横: "28日"): on the same row,
+        // the next one just right of the first, both narrower than a full character
+        let tcy = vertical && {
+            let overlap = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+            let full = chars.iter().map(|c| c.bbox[2] - c.bbox[0]).fold(0.0, f64::max);
+            overlap > 0.5 * (a[3] - a[1]).min(b[3] - b[1]) && b[0] >= a[0] && b[0] - a[2] < full * 0.3 && (a[2] - a[0]) < full * 0.75 && (b[2] - b[0]) < full * 0.75
+        };
+        if !tcy && (side > size * gap || back) {
             lines.push(vec![i]);
         } else {
             lines.last_mut().unwrap().push(i);
@@ -834,52 +879,7 @@ pub fn simplify(mut poly: Vec<P>, tol: f64) -> Vec<P> {
     poly
 }
 
-// ---------------------------------------------------------------------- Koharu text masks
-
-pub struct KoharuTextMask {
-    pub engine: Box<dyn Engine>,
-    pub model: ModelRef,
-    cut: f32,
-}
-
-impl KoharuTextMask {
-    pub fn load(o: &Options) -> Result<Self, String> {
-        let l = locate(ZooId::KoharuTextMask, o)?;
-        let backend = o.backend(ZooId::KoharuTextMask);
-        if l.files.onnx.is_none() && l.files.ncnn.is_none() {
-            return Err("Koharu text masks have not been converted yet: open AI → Models… and press Convert.".into());
-        }
-        let engine = crate::engine::load(&l.files, backend, &o.runtime())?;
-        let model = model_ref(&l, backend, &engine.label())?;
-        Ok(KoharuTextMask { engine, model, cut: logit(o.tune.textmask_threshold) })
-    }
-
-    pub fn config(&self) -> BTreeMap<String, serde_json::Value> {
-        let mut m = BTreeMap::new();
-        m.insert("input".into(), "long side resized to 1024 (bilinear), padded right and bottom with 128 grey, raw 0-255 RGB".into());
-        m.insert("output".into(), "high-resolution text logits > 0, padding cropped, resized to the page (nearest)".into());
-        m
-    }
-
-    /// Which pixels of the page are text (255) or not (0).
-    pub fn mask(&mut self, img: &image::RgbaImage) -> Result<image::GrayImage, String> {
-        let (w, h) = img.dimensions();
-        let scale = 1024.0 / w.max(h) as f64;
-        let (rw, rh) = (((w as f64 * scale).round() as u32).clamp(1, 1024), ((h as f64 * scale).round() as u32).clamp(1, 1024));
-        let small = image::imageops::resize(img, rw, rh, image::imageops::FilterType::Triangle);
-        let mut canvas = image::RgbaImage::from_pixel(1024, 1024, image::Rgba([128, 128, 128, 255]));
-        image::imageops::overlay(&mut canvas, &small, 0, 0);
-        let out = self.engine.run(3, 1024, 1024, planar(&canvas, |_, v| v))?;
-        let t: &Tensor = out.first().ok_or("the mask model returned nothing")?;
-        let d = t.dims();
-        let (mh, mw) = (d[d.len() - 2], d[d.len() - 1]);
-        let small_mask = image::GrayImage::from_fn(rw, rh, |x, y| {
-            let (mx, my) = ((x as usize * mw / 1024).min(mw - 1), (y as usize * mh / 1024).min(mh - 1));
-            image::Luma([if t.data[my * mw + mx] > self.cut { 255 } else { 0 }])
-        });
-        Ok(image::imageops::resize(&small_mask, w, h, image::imageops::FilterType::Nearest))
-    }
-}
+// ------------------------------------------------------------------------------ Hayai
 
 /// Input side Hayai was exported for (letterboxed).
 pub const HAYAI_SIDE: u32 = 1024;

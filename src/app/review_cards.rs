@@ -50,7 +50,8 @@ fn suggestion_label(s: &Suggest, cfg: &ProjectConfig) -> String {
     match s {
         Suggest::Recognizability(r) => r.name().to_string(),
         Suggest::Class(c) => cfg.class(c).map(|c| c.name.clone()).unwrap_or(c.clone()),
-        Suggest::Language(l, sc) => format!("{} {}", l.clone().unwrap_or_default(), sc.clone().unwrap_or_default()),
+        Suggest::Language(l, sc) => format!("{} {}", l.clone().unwrap_or_default(), sc.clone().unwrap_or_default()).trim().to_string(),
+        Suggest::Script(sc) => sc.clone(),
         Suggest::Writing(wm, d) => format!("{} · {}", wm.name(), d.name()),
         Suggest::Order(n) => format!("order {n}"),
         Suggest::ProposeChars(n) => format!("propose {n} boxes"),
@@ -135,7 +136,7 @@ impl App {
                 }
             }
             ui.checkbox(&mut r.active_border, "Border").on_hover_text("B");
-            ui.checkbox(&mut r.other_borders, "Other labels").on_hover_text("O");
+            ui.checkbox(&mut r.other_borders, "Other labels").on_hover_text("O: tap to show or hide, hold to peek");
             if ui.checkbox(&mut self.settings.review_fullscreen, "Full screen").changed() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.settings.review_fullscreen));
                 self.settings.save();
@@ -161,7 +162,8 @@ impl App {
         let mut wf = self.settings.workflow.clone();
         for p in Pass::ALL {
             let mut on = wf.passes.contains(&p);
-            if ui.checkbox(&mut on, RichText::new(p.name()).strong()).on_hover_text(p.hint()).changed() {
+            let name = if p.optional() { format!("{} (optional)", p.name()) } else { p.name().to_string() };
+            if ui.checkbox(&mut on, RichText::new(name).strong()).on_hover_text(p.hint()).changed() {
                 if on {
                     wf.passes.push(p);
                 } else {
@@ -169,15 +171,70 @@ impl App {
                 }
             }
             if p == Pass::MissingBoxes && on {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(24.0);
-                    ui.radio_value(&mut wf.missing_at_end, false, "right after the line boxes");
-                    ui.radio_value(&mut wf.missing_at_end, true, "at the end (new boxes then get the passes they missed)");
-                });
+                for (v, text) in [(false, "right after the line boxes"), (true, "at the end (new boxes then get the passes they missed)")] {
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        ui.radio_value(&mut wf.missing_at_end, v, text);
+                    });
+                }
             }
         }
         ui.checkbox(&mut wf.skip_checked, "Leave out what is already checked");
+        ui.checkbox(&mut wf.focus_level, "Show only the level being reviewed").on_hover_text("Reviewing lines shows only lines (and the line's own characters): no panels, balloons or regions. O shows the others: tap to toggle, hold to peek");
         ui.checkbox(&mut wf.least_sure_first, "Least sure transcriptions first").on_hover_text("On each page, lines the two readers read differently, the text check doubts, or the model was unsure of come first; the others follow in order of the model's confidence");
+        // what each level is asked (project-wide: it decides what approval needs)
+        let mut cfg = self.cfg();
+        let before = cfg.quick.clone();
+        egui::CollapsingHeader::new("Advanced: what is asked, level by level").id_salt("review-advanced").show(ui, |ui| {
+            ui.label(RichText::new("Untick what you don't want to review: a question asked for no level is never asked. “Must answer” keeps a label from being approved until it is answered. These settings belong to the project.").color(MUTED).size(11.0));
+            let levels = [Level::Container, Level::Region, Level::Line, Level::Word, Level::Char];
+            egui::Grid::new("review-fields").num_columns(levels.len() + 2).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
+                ui.label("");
+                for l in levels {
+                    ui.label(RichText::new(l.name()).color(MUTED).size(11.0));
+                }
+                ui.label(RichText::new("Must answer").color(MUTED).size(11.0));
+                ui.end_row();
+                for (field, name) in assist::LEVEL_FIELDS {
+                    ui.label(name);
+                    let mut set = cfg.quick.field_levels.get(field).cloned().unwrap_or_else(|| assist::usual_levels(field));
+                    let start = set.clone();
+                    for l in levels {
+                        // text types also go on balloons; the other questions are about text
+                        let possible = l != Level::Container || field == "classes";
+                        let mut on = set.contains(&l);
+                        if ui.add_enabled(possible, egui::Checkbox::without_text(&mut on)).changed() {
+                            if on {
+                                set.insert(l);
+                            } else {
+                                set.remove(&l);
+                            }
+                        }
+                    }
+                    if set != start {
+                        cfg.quick.field_levels.insert(field.to_string(), set);
+                    }
+                    let mut req = cfg.quick.required_fields.iter().any(|f| f == field);
+                    if ui.checkbox(&mut req, "").changed() {
+                        if req {
+                            cfg.quick.required_fields.push(field.to_string());
+                        } else {
+                            cfg.quick.required_fields.retain(|f| f != field);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            if ui.small_button("Back to the usual questions").clicked() {
+                cfg.quick.field_levels.clear();
+            }
+        });
+        if cfg.quick != before {
+            if let Some(s) = self.store.as_mut() {
+                s.manifest.config.quick = cfg.quick;
+                s.manifest_dirty = true;
+            }
+        }
         if wf != self.settings.workflow {
             self.settings.workflow = wf;
             self.settings.save();
@@ -292,7 +349,9 @@ impl App {
                 let Some(a) = self.ann(&aid).cloned() else { return };
                 self.item_header(ui, &a);
                 match pass {
-                    Pass::LineBoxes => self.line_box_card(ui, &a, &ctx),
+                    Pass::LineBoxes | Pass::Regions | Pass::Containers | Pass::Panels | Pass::CharShapes => self.line_box_card(ui, &a, &ctx),
+                    Pass::CharText => self.char_text_card(ui, &a),
+                    Pass::ReadingOrder => self.order_card(ui, Some(&a)),
                     Pass::Transcription => self.transcription_card(ui, &a, &ctx),
                     Pass::CharBoxes => self.char_card(ui, &a),
                     Pass::Legibility => self.quick_card(ui, &a, "recognizability"),
@@ -369,7 +428,18 @@ impl App {
         let tilt = assist::straighten(&a.geometry, self.cfg().quick.straighten_max_deg).is_some();
         let ai = a.provenance.origin == Origin::Ai && a.review.state == ReviewState::AiProposed;
         let (mut t, mut s, mut rej, mut del) = (false, false, false, false);
+        let outline = match a.level {
+            _ if matches!(a.geometry, Geometry::Polygon { .. }) => None,
+            Level::Region => self.cur().and_then(|p| assist::outline_lines(p, a, 3.0)),
+            Level::Line | Level::Word => self.cur().and_then(|p| assist::outline_chars(p, a, 1.0)),
+            _ => None,
+        };
+        let mut use_outline = false;
         ui.horizontal_wrapped(|ui| {
+            if outline.is_some() {
+                let (name, tip) = if a.level == Level::Region { ("Outline its lines (polygon)", "A step for each line, instead of a box with empty corners") } else { ("Outline its character boxes (polygon)", "A step for each character, instead of a box with empty corners") };
+                use_outline = ui.button(name).on_hover_text(tip).clicked();
+            }
             if tight.is_some() {
                 t = ui.add(egui::Button::new(RichText::new("Fit to the text (green)  Ctrl+T").color(Color32::WHITE)).fill(Color32::from_rgb(40, 110, 70))).clicked();
             }
@@ -384,8 +454,50 @@ impl App {
         if tight.is_none() {
             ui.label(RichText::new("Already fits its text.").color(GOOD).size(11.0));
         }
-        ui.label(RichText::new("Shift+arrows grow a side · Ctrl+arrows shrink it · Alt+arrows move · or drag the edges").color(MUTED).size(10.5));
-        if t {
+        // the shape itself: its kind and its angle
+        let mut convert = None;
+        let mut turn = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Shape").color(MUTED));
+            for (kind, name) in [("box", "Box"), ("quad", "Quadrilateral"), ("polygon", "Polygon")] {
+                if ui.selectable_label(a.geometry.kind() == kind, name).clicked() && a.geometry.kind() != kind {
+                    convert = Some(kind);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Rotate").color(MUTED));
+            for (d, name, tip) in [(-90.0, "-90°", "Turn left"), (-1.0, "-1°", "Turn left (comma)"), (-0.1, "-0.1°", "Turn left (Shift+comma)"), (0.1, "+0.1°", "Turn right (Shift+period)"), (1.0, "+1°", "Turn right (period)"), (90.0, "+90°", "Turn right")] {
+                let b = ui.small_button(name);
+                let b = if tip.is_empty() { b } else { b.on_hover_text(tip) };
+                if b.clicked() {
+                    turn = Some(d);
+                }
+            }
+            if let Geometry::Box { rotation_deg, .. } = a.geometry {
+                let mut deg = rotation_deg;
+                if ui.add(egui::DragValue::new(&mut deg).range(-180.0..=180.0).speed(0.1).suffix("°").max_decimals(2)).changed() {
+                    turn = Some(deg - rotation_deg);
+                }
+            }
+        });
+        ui.label(RichText::new("Shift+arrows grow a side · Ctrl+arrows shrink it · Alt+arrows move · , and . rotate (Shift: finer) · or drag the edges").color(MUTED).size(10.5));
+        if let Some(kind) = convert {
+            self.convert_selection(ctx, kind);
+            return;
+        }
+        if let Some(d) = turn {
+            self.rotate_selection(d);
+            return;
+        }
+        if let (true, Some(poly)) = (use_outline, outline) {
+            let id = a.id.clone();
+            self.op(move |p, _, _, _| {
+                if let Some(x) = p.get_mut(&id) {
+                    x.geometry = poly;
+                }
+            });
+        } else if t {
             self.tighten_selection(ctx);
         } else if s {
             self.straighten_selection(ctx, false);
@@ -401,6 +513,7 @@ impl App {
 
     fn transcription_card(&mut self, ui: &mut Ui, a: &Annotation, ctx: &egui::Context) {
         let aid = a.id.clone();
+        let aid_key = a.id.clone();
         let Some(page) = self.cur().cloned() else { return };
         let (mut tmode, mut overlay, mut opacity, focus_req, mut independent) = {
             let r = self.review.as_ref().unwrap();
@@ -487,7 +600,9 @@ impl App {
         let text_block = |ui: &mut Ui, edited: &mut Annotation, independent: &mut String, confirm: &mut bool| match tmode {
             TMode::ImageOnly => {
                 ui.label(RichText::new("Your own reading (the stored text stays hidden)").color(MUTED).size(11.5));
-                let r = ui.add(TextEdit::singleline(independent).font(FontId::proportional(22.0)).desired_width(f32::INFINITY).hint_text("type what you read"));
+                // a fixed identity: what is shown above changes while typing (agreement, text
+                // check), and a position-based one would make the field lose focus
+                let r = ui.add(TextEdit::singleline(independent).id_salt(("review-independent", &aid_key)).font(FontId::proportional(22.0)).desired_width(f32::INFINITY).hint_text("type what you read"));
                 if focus_req {
                     r.request_focus();
                 }
@@ -521,7 +636,7 @@ impl App {
                 let t = edited.transcription.get_or_insert_with(Default::default);
                 let multi = t.text.contains('\n');
                 let te = if multi { TextEdit::multiline(&mut t.text) } else { TextEdit::singleline(&mut t.text) };
-                let r = ui.add(te.font(FontId::proportional(24.0)).desired_width(f32::INFINITY).hint_text("Exact visible text"));
+                let r = ui.add(te.id_salt(("review-transcription", &aid_key)).font(FontId::proportional(24.0)).desired_width(f32::INFINITY).hint_text("Exact visible text"));
                 if focus_req {
                     r.request_focus();
                 }
@@ -759,22 +874,148 @@ impl App {
                 }
                 ui.label(RichText::new("Click lines with Ctrl to select several, or drag a frame around them.").color(MUTED).size(11.0));
             }
+            Pass::MissingChars => {
+                ui.label(RichText::new(format!("{} character box(es) on this page. Draw any still missing; each goes into the line it lies in.", count(Level::Char))).size(13.0));
+                self.tool_row(ui);
+            }
             Pass::Containers | Pass::Panels => {
                 let l = pass.draw_level().unwrap_or(Level::Container);
                 ui.label(RichText::new(format!("{} {}(s) on this page. Draw missing ones; select labels and press Ctrl+G to group them into one.", count(l), l.name().to_lowercase())).size(13.0));
                 self.tool_row(ui);
             }
             Pass::ReadingOrder => {
+                self.order_card(ui, None);
                 let cfg = self.cfg();
-                let ordered = page.annotations.iter().filter(|a| a.level != Level::Char && !assist::is_unordered(a, &cfg) && a.reading_order.is_some()).count();
                 let free = page.annotations.iter().filter(|a| a.level != Level::Char && assist::is_unordered(a, &cfg)).count();
-                ui.label(RichText::new(format!("{ordered} label(s) numbered inside their parent; {free} left out of the order (background text, sound effects, page numbers, furigana).")).size(13.0));
-                ui.label(RichText::new("Select a label and press Alt+↑/↓ to move it earlier or later.").color(MUTED).size(11.0));
-                if ui.button("Suggest again from the layout").clicked() {
-                    self.prepare_order();
+                if free > 0 {
+                    ui.label(RichText::new(format!("{free} label(s) of this page are read outside the order (types chosen in Project settings → reading order: by default in-world text, sound effects, titles & publishing, furigana).")).color(MUTED).size(10.5));
                 }
             }
             _ => {}
+        }
+    }
+
+    /// One character's text: its picture, the text (fixed identity, so typing keeps focus) and
+    /// its line's reading at that place, one click away.
+    fn char_text_card(&mut self, ui: &mut Ui, a: &Annotation) {
+        let Some(page) = self.cur().cloned() else { return };
+        self.crop(ui, a, vec2(ui.available_width(), 140.0));
+        let from_line = assist::char_text_from_line(&page, a);
+        let mut text = a.text().to_string();
+        // a character that says something else than its line stands out in red
+        let differs = from_line.as_ref().is_some_and(|l| !a.text().trim().is_empty() && l != a.text());
+        let mut te = TextEdit::singleline(&mut text).id_salt(("review-char-text", a.id.clone())).font(FontId::proportional(34.0)).desired_width(120.0).hint_text(from_line.clone().unwrap_or_default());
+        if differs {
+            te = te.background_color(Color32::from_rgb(120, 30, 34));
+        }
+        let r = ui.add(te);
+        // E edits, as for lines
+        if let Some(rv) = self.review.as_mut() {
+            if std::mem::take(&mut rv.focus_editor) {
+                r.request_focus();
+            }
+        }
+        let confirm = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.label(RichText::new("E edits · Enter accepts").color(MUTED).size(10.5));
+        if r.changed() {
+            let id = a.id.clone();
+            let t = text.clone();
+            if let Some(x) = self.cur_mut().and_then(|p| p.get_mut(&id)) {
+                x.transcription.get_or_insert_with(Default::default).text = t;
+            }
+        }
+        let key = self.review.as_mut().map(|r| std::mem::take(&mut r.take_line)).unwrap_or(false);
+        match from_line {
+            Some(l) if l != a.text() => {
+                let mut take = key;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Its line reads here:").color(if differs { BAD } else { MUTED }).size(11.5));
+                    let b = egui::Button::new(RichText::new(&l).size(18.0).color(Color32::WHITE)).fill(if differs { Color32::from_rgb(150, 40, 44) } else { ACCENT });
+                    take |= ui.add(b).on_hover_text("Use the line's reading  (L; Enter also takes it when the character is empty)").clicked();
+                    ui.label(RichText::new("L").color(MUTED).size(11.0));
+                });
+                if take {
+                    let id = a.id.clone();
+                    self.op(move |p, _, _, _| {
+                        if let Some(x) = p.get_mut(&id) {
+                            x.transcription.get_or_insert_with(Default::default).text = l;
+                        }
+                    });
+                }
+            }
+            Some(_) => {
+                ui.label(RichText::new("✔ the same as its line").color(GOOD).size(11.5));
+            }
+            None => {
+                ui.label(RichText::new("Its line's text does not line up with its characters (different counts).").color(MUTED).size(11.0));
+            }
+        }
+        if confirm {
+            self.commit();
+            self.review_confirm(ui.ctx());
+        }
+    }
+
+    /// The order of a parent's children (`None`: the page's top-level labels), as a list.
+    fn order_card(&mut self, ui: &mut Ui, parent: Option<&Annotation>) {
+        let Some(page) = self.cur().cloned() else { return };
+        let cfg = self.cfg();
+        let kids = assist::ordered_children(&page, &cfg, parent.map(|p| p.id.as_str()));
+        // "the 3 lines inside this text region", "the 4 panels of the page"
+        let mut kinds: Vec<&str> = kids.iter().map(|k| k.level.name()).collect();
+        kinds.dedup();
+        let what = if kinds.len() == 1 { format!("{}(s)", kinds[0].to_lowercase()) } else { "labels".to_string() };
+        let inside = parent.map(|p| format!("inside this {}", p.level.name().to_lowercase())).unwrap_or_else(|| "of the page (outside any panel)".into());
+        ui.label(RichText::new(format!("Reading order of the {} {what} {inside}:", kids.len())).size(13.0).strong());
+        let mut pick = None;
+        for k in &kids {
+            let what = if k.text().trim().is_empty() { k.level.name().to_string() } else { k.text().replace('\n', " ").chars().take(24).collect() };
+            let n = k.reading_order.map(|n| n.to_string()).unwrap_or_else(|| "–".into());
+            if ui.selectable_label(self.selection.contains(&k.id), format!("{n}.  {what}")).clicked() {
+                pick = Some(k.id.clone());
+            }
+        }
+        if let Some(id) = pick {
+            self.selection = vec![id];
+        }
+        ui.label(RichText::new("Click them on the page in reading order: the first click starts again at 1. Or select one and press Alt+↑/↓. Enter accepts.").color(MUTED).size(11.0));
+        let (mut again, mut reverse, mut restart) = (false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            again = ui.button("Suggest from the layout").clicked();
+            reverse = ui.button("Reverse").on_hover_text("Last becomes first").clicked();
+            restart = ui.button("Click from 1 again").clicked();
+        });
+        let parent_id = parent.map(|p| p.id.clone());
+        if again {
+            let pid = parent_id.clone();
+            let dir = crate::assist::page_direction(self.cur_id().and_then(|id| self.store.as_ref().and_then(|s| s.entry(&id))).map(|e| &e.source), &cfg);
+            self.op(move |p, cfg, _, _| {
+                // this parent's children only: cleared, then suggested again
+                let ids: Vec<String> = assist::ordered_children(p, cfg, pid.as_deref()).iter().map(|a| a.id.clone()).collect();
+                for id in &ids {
+                    if let Some(a) = p.get_mut(id) {
+                        a.reading_order = None;
+                    }
+                }
+                assist::apply_order(p, cfg, dir);
+            });
+        }
+        if reverse {
+            let ids: Vec<String> = kids.iter().map(|k| k.id.clone()).collect();
+            self.op(move |p, _, _, _| {
+                let n = ids.len() as u32;
+                for (k, id) in ids.iter().enumerate() {
+                    if let Some(a) = p.get_mut(id) {
+                        a.reading_order = Some(n - k as u32);
+                        a.reading.get_or_insert_with(Default::default).source = Some(OrderSource::Manual);
+                    }
+                }
+            });
+        }
+        if restart {
+            self.set_tool(Tool::Order);
+            self.order_parent = None;
+            self.order_next = 1;
         }
     }
 
@@ -797,6 +1038,26 @@ impl App {
         let cfg = self.cfg();
         let aid = a.id.clone();
         let Some(page) = self.cur().cloned() else { return };
+        // the labels still to approve on this page that have nothing open: all at once
+        let (pos, items) = self.review.as_ref().map(|r| (r.session.pos, r.session.items.clone())).unwrap_or_default();
+        let ready: Vec<String> = items
+            .iter()
+            .skip(pos)
+            .filter(|i| i.pass == Pass::Rest && i.page_id == page.page_id)
+            .filter_map(|i| i.annotation_id.clone())
+            .filter(|id| page.get(id).is_some_and(|x| x.review.state < ReviewState::HumanReviewed && assist::blocking(&assist::needs(x, &page, &cfg), &cfg.quick).is_empty()))
+            .collect();
+        if ready.len() > 1 && ui.add(egui::Button::new(RichText::new(format!("Approve all {} labels left with nothing open", ready.len())).color(Color32::WHITE)).fill(Color32::from_rgb(46, 125, 80))).on_hover_text("One undo step; labels with something open stay in the list").clicked() {
+            let ids = ready.clone();
+            let n = self
+                .op(move |p, cfg, user, now| ids.iter().filter(|id| assist::quick_approve(p, id, cfg, user, now).is_ok()).count())
+                .unwrap_or(0);
+            // go on to the first step that is not one of those
+            let next = items.iter().enumerate().skip(pos).find(|(_, i)| !(i.pass == Pass::Rest && i.annotation_id.as_ref().is_some_and(|id| ready.contains(id)))).map(|(k, _)| k).unwrap_or(items.len().saturating_sub(1));
+            self.flash(format!("{n} label(s) approved (Ctrl+Z undoes)"), ui.ctx());
+            self.review_goto(next);
+            return;
+        }
         self.crop(ui, a, vec2(ui.available_width(), 110.0));
         if !a.text().is_empty() {
             ui.label(RichText::new(format!("“{}”", a.text().replace('\n', " "))).size(15.0));
@@ -863,7 +1124,7 @@ impl App {
                                     picked = Some((f, ans.clone()));
                                 }
                             }
-                            if matches!(f, "classes" | "language" | "direction" | "recognizability") && ui.small_button("Unknown").clicked() {
+                            if matches!(f, "classes" | "language" | "script" | "direction" | "recognizability") && ui.small_button("Unknown").clicked() {
                                 unknown = Some(f);
                             }
                             if f == "perspective" && ui.small_button("Adjust…").clicked() {

@@ -377,3 +377,25 @@ fn clipped_character_boxes_grow_back_to_their_strokes() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn separate_dakuten_join_their_character() {
+    let c = |t: &str, x: f64| zoo::SpotChar { text: t.into(), bbox: [x, 0.0, x + 10.0, 10.0], score: 0.9 };
+    let merged = zoo::merge_marks(vec![c("か", 0.0), c("゛", 0.0), c("い", 20.0), c("ア", 40.0), c("゛", 40.0), c("ほ", 60.0), c("゜", 60.0)]);
+    let t: Vec<&str> = merged.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(t, vec!["が", "い", "ア゛", "ぽ"]);
+}
+
+/// Digits set side by side in a vertical column (縦中横, "28日") stay in that column's line.
+#[test]
+fn side_by_side_digits_stay_in_their_column() {
+    let c = |t: &str, b: [f64; 4]| zoo::SpotChar { text: t.into(), bbox: b, score: 0.99 };
+    let chars = vec![
+        c("2", [50.0, 18.0, 67.0, 46.0]), c("8", [66.0, 18.0, 83.0, 46.0]), c("日", [55.0, 51.0, 78.0, 81.0]), c("未", [50.0, 83.0, 82.0, 115.0]), c("明", [52.0, 118.0, 81.0, 149.0]),
+        c("2", [9.0, 18.0, 25.0, 46.0]), c("6", [25.0, 18.0, 41.0, 47.0]), c("歳", [8.0, 50.0, 40.0, 82.0]), c("の", [10.0, 86.0, 39.0, 113.0]),
+    ];
+    let (v, lines) = zoo::group_lines(&chars, 0.6);
+    let texts: Vec<String> = lines.iter().map(|l| l.iter().map(|&k| chars[k].text.clone()).collect()).collect();
+    assert!(v);
+    assert_eq!(texts, vec!["28日未明", "26歳の"]);
+}

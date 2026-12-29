@@ -416,7 +416,7 @@ fn blank_page() -> SamplePage {
 pub fn create_project(dir: &Path, user: &str) -> Result<Store, String> {
     let mut cfg = ProjectConfig::default();
     // characters required on signs only, as an example of a per-class rule
-    cfg.level_overrides.push(LevelOverride { class: "signage".into(), level: Level::Char, requirement: Requirement::Required });
+    cfg.level_overrides.push(LevelOverride { class: "diegetic".into(), level: Level::Char, requirement: Requirement::Required });
     let mut store = Store::create(dir, "Comic OCR sample", cfg, user)?;
     let tmp = dir.join(".labeldesk").join("sample-src");
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
@@ -457,7 +457,11 @@ pub fn create_project(dir: &Path, user: &str) -> Result<Store, String> {
             a.parent = tr.parent.and_then(|k| keys.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v.clone()));
             a.reading_order = tr.order;
             if let Some(c) = tr.class {
-                a.classes = BTreeSet::from([c.to_string()]);
+                // written with the fine types; stored as a broad type and a tag
+                a.classes = BTreeSet::from([current_class(c).to_string()]);
+                if let Some(t) = RETIRED_CLASSES.iter().find(|r| r.0 == c).and_then(|r| r.3) {
+                    a.tags.insert(t.to_string());
+                }
             }
             if let Some((text, lang, script, wm, dir)) = &tr.text {
                 a.transcription = Some(Transcription {

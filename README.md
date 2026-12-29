@@ -8,7 +8,7 @@ keeps everything in plain, Git-friendly JSON files.
 It runs fully offline. The intended way to work: **local models pre-annotate, you audit.** One
 click runs them in order: panels, balloons, text regions and sound effects with their masks
 (Hayai segmentation), lines, text and character boxes read from each text region
-(manga-ocr-charspot-base, fitted to the ink), a **second reading** of every line by an
+(manga-ocr-charspot v2, fitted to the ink), a **second reading** of every line by an
 independent, less accurate model (PP-OCRv6 manga), and the reading order. You then audit, the
 least sure lines first:
 the **transcription sheet** shows every line of a page at once, picture beside text, with the
@@ -26,6 +26,21 @@ ONNX Runtime, or on any graphics card with a Vulkan driver through ncnn.
   (handy to flatten slanted text); keyboard resizing (Shift/Ctrl/Alt + arrows in Review Mode).
 - **Hierarchy**: page → panel → container (balloon, caption, sign) → text region → line → word
   → character. Ctrl+G groups the selected labels into a new parent of the next coarser level.
+- **Lines that go together without a box**: Edit → **Link the selected lines as one text** links
+  spread-out lines (a title over a cover) in reading order, drawn as a dotted path, with no region
+  around them; Ctrl+G does this by itself when a region around them would cover other text. The
+  text check reads linked lines as one text.
+- **Split** (S) follows the writing direction: a horizontal-writing box splits into rows, a
+  vertical one into columns (the right one first for right-to-left text).
+- **Panel cut** (U): drag an area; it becomes a panel minus the panels it touches (and any boxes
+  you had selected). With that panel selected, click another box to take it out too. Panels
+  lying wholly inside the area stay (a panel can't have holes).
+- **Regions that follow their lines**: grouping tilted lines (Ctrl+G) gives a box at the same
+  tilt; charspot's lines that slant get a rotated box along their characters; a text region
+  whose lines have different lengths offers **Outline its lines (polygon)**, a step per line.
+- **Paint first, box after** (Mask tool, nothing selected): paint over a text with the brush,
+  then **Make a box from it**: a label of the drawing level fitted to the painting, with the
+  painting as its text-pixel mask.
 - **Fit to the text** (Ctrl+T, Edit → Fit to the text, or the green suggestion on the page):
   grows a box over strokes it cuts off (a character clipped by a few pixels, a dakuten left
   outside) or shrinks it to its strokes, keeping its angle. Each connected stroke that lies
@@ -160,10 +175,9 @@ Models are read from the Hugging Face cache (`~/.cache/huggingface/hub`, or
 pip install -U huggingface_hub
 hf download Kellenok/PP-OCRv6_manga            # the second reader (v0.2 or newer)
 hf download deepghs/AnimeText_yolo             # text blocks
-hf download muscgab/manga-ocr-charspot-base model.onnx config.json vocab.json
+hf download muscgab/manga-ocr-charspot-v2-base model.onnx config.json vocab.json   # or -small, -tiny, -nano
                                                # the main reader: lines, characters with boxes and scores (Apache-2.0)
                                                # (add model_fast.onnx for the faster file)
-hf download mayocream/koharu-text-sam-ts-l     # text masks
 hf download JustANormalTinkerer/hayai-yolo26m-segmentation-better
                                                # panels, balloons, text regions, sound effects (Hayai M)
 hf download JustANormalTinkerer/hayai-yolo26l-segmentation
@@ -195,8 +209,7 @@ are tested in a separate process first and refused instead of stopping the app).
 |---|---|---|
 | PP-OCRv6 manga (second reader) | its ONNX files | — |
 | AnimeText YOLO (n/s/m/l/x) | its ONNX files | convert to ncnn |
-| manga-ocr-charspot-base | `model.onnx` (177 MB), or `model_fast.onnx` (about 1.5× faster on processors without VNNI, slightly less accurate on hard text; choose in the Models window) | not possible (decoding inside the graph); well under a second per region on a processor |
-| Koharu text masks | **Convert to ONNX** first | then convert to ncnn |
+| manga-ocr-charspot v2 (base, small, tiny or nano; choose in the Models window) | `model.onnx`, or `model_fast.onnx` (about 1.5× faster on processors without VNNI, slightly less accurate on hard text; choose in the Models window) | not possible (decoding inside the graph); well under a second per region on a processor |
 | Hayai segmentation (YOLO26m) | its ONNX file (95 MB), about 2–3 s per page on a processor | convert to ncnn |
 | Hayai segmentation (YOLO26l) | its ONNX file, about 3 s per page on a processor | convert to ncnn |
 | Text masks (BiRefNet, glyph) | **Convert to ONNX** first (under a minute, 380 MB); about a second per text label on a processor | — |
@@ -227,18 +240,11 @@ exporting. Its licence is the DINOv3 licence (in the repository).
 overlap (IoU) for merging boxes; Hayai's score threshold, one per class if you like (panels,
 balloons, text, sound effects), overlap, mask threshold and most instances per page;
 charspot's least character score and how far sideways a character must jump to start a new
-line; PP-OCR's language model (on/off, weight, beam width); the text masks' pixel threshold;
+line; PP-OCR's language model (on/off, weight, beam width);
 the text check's doubt thresholds. Each has a “Back to the defaults” button, and every run
 records the values it used.
 
-The Koharu text mask model ships as PyTorch weights only. **Convert to ONNX** needs Python
-3.10+ once: LabelDesk uses the Python environment set in the Models window (PyTorch processor
-build and Hi-SAM's code at a fixed commit, about 1 GB on disk) and runs
-`convert/export_koharu.py`, which computes attention in slices so the exported model needs a
-fraction of the memory. Each conversion writes `conversion.json` (sources with SHA-256, tools,
-outputs) next to its result.
-
-The text check model also ships as safetensors only. Its converter (`convert/export_modernbert.py`)
+The text check model ships as safetensors only (each conversion writes `conversion.json`: sources with SHA-256, tools, outputs). Its converter (`convert/export_modernbert.py`)
 writes the network out in plain PyTorch, so it needs only PyTorch, safetensors and onnx in the
 chosen Python environment (no `transformers`); when `transformers` is there it compares the two
 (they agree to within 0.00001), and it checks the ONNX file with ONNX Runtime when that is
@@ -284,6 +290,44 @@ All shortcuts are listed (and can be changed) in **Help → Keyboard shortcuts**
 
 ### Review passes
 
+While reviewing, only the labels of the level in focus are drawn (reviewing lines: lines, and
+the line's own characters; no panels, balloons or regions): tap **O** to show the others, or
+hold it to peek. The reviewed box fills 70% of the view (Project settings, quick review:
+20–95%); resizing a side from the keyboard zooms twice as close on that side. **Shift+T** (View
+→ Text beside each line) draws each line's text next to it on the page, in blue, each character
+level with its own glyph (from the character boxes, or cells proposed from the line), sized to
+the gap so the next line stays visible.
+
+Each box step can change the shape (box, quadrilateral, polygon) and its angle: the ±90°, ±1°
+and ±0.1° buttons, an angle field, comma and period (1°; with Shift 0.1°), or the round handle on
+the page, as outside Review Mode; the corner and side handles show too. Lines whose characters
+differ in size offer **Outline its character boxes (polygon)**. Two optional passes check
+character boxes: **Missing character boxes** (draw them) and **Character box shapes** (each box
+one by one); switch them on in the review setup.
+
+Text regions, balloons and panels are checked like lines: after the page step for drawing and
+grouping, each box gets its own step, shown alone. The reading order is a sub-step of each
+level: right after a level's boxes, the order inside each of its labels (the lines of each
+region, the regions and lines of each balloon, the balloons of each panel; the panels after
+them all), each shown with only that parent and its children. Click the children on the page in
+reading order (the first click starts again at 1), or use Alt+↑/↓, Reverse, or Suggest; Enter
+accepts. An order step only appears where there are at least two labels to put in order (text
+read outside the order, like titles & publishing by default, doesn't count).
+
+**What is asked, level by level** (Review setup → Advanced): for transcription, legibility, text
+type, language, script, writing direction and your confidence, tick the levels (balloon, region,
+line, word, character) where it is asked and whether it must be answered before approval; a
+question with no level ticked is never asked (e.g. the script but not the language, or your
+confidence for every character). These settings belong to the project.
+
+The optional **Character transcriptions** pass checks each character's text, with its
+line's reading at that place one click away (**L** takes it; Enter takes it when the character is empty; a character that differs from its line is shown in red).
+
+**What flows down**: a label's text type, and its language, script and writing direction once
+confirmed, are taken on by the labels inside it (lines, words, characters) unless set on them
+by hand: a region confirmed as English makes its lines and their characters English.
+
+
 | Pass | What you do |
 |---|---|
 | Line boxes | Check every line box; Shift/Ctrl+arrows grow/shrink a side, Alt+arrows move, Ctrl+T fits it to the ink (grow or shrink) |
@@ -294,19 +338,28 @@ All shortcuts are listed (and can be changed) in **Help → Keyboard shortcuts**
 | Text regions | Accept suggested groups or group the selection with Ctrl+G |
 | Text containers / Panels | Check, draw, and group balloons, captions, signs and panels |
 | Legibility / Text type | One answer per text region, passed on to its lines |
-| Confidence | Certain or uncertain, per line |
-| Everything else | The remaining required fields, then approve |
-| Reading order | Suggested inside each parent among labels of the same level; fix with Alt+↑/↓ |
+| Confidence | Certain or uncertain, per line (or the levels you choose, characters included) |
+| Approve each label | Whatever the other passes left open, then the label is approved (marked as reviewed by you: what counts as checked data for progress, releases and Git); labels with nothing open can be approved all at once |
+| Reading order | A sub-step of each level (see above); a parent with fewer than two labels to order gets no step |
 
 ### Text types and attributes
 
-Types: Dialogue, Thought, Narration, Signage, **Secondary text** (meant to be read but not story
-text: screens, notes, labels), **Background text** (part of the drawing), Sound effect, Title,
-Credits, Page number, Other. Background text, sound effects, page numbers and furigana are read
-outside the reading order (configurable).
+Four broad types, so choosing is quick: **Story text** (dialogue, thoughts, narration, asides),
+**Diegetic** (in-world text the characters could see: signs, screens, labels, book covers,
+posters, packaging, writing in the background), **Sound effect**, **Titles & publishing**
+(titles and logos, credits, publishing details, page numbers), and Other. More precision is a
+tag, offered under the chosen type on each label (dialogue / thought / narration / aside; sign
+/ screen / label / book / poster / packaging / background; title / credits / page number).
+Diegetic text, sound effects, titles & publishing and furigana are read outside the reading
+order (configurable). Older projects are updated from Project settings: each label gets the
+broad type and keeps its old type as a tag.
 
-Attributes are optional and configurable: handwritten, furigana, monospace, stylized, outlined,
-curved. Rotation and mirroring belong to the orientation, not to attributes.
+Attributes are optional and configurable: handwritten, furigana, monospace (shown as “equal
+width”: every character takes the same width, as on a typewriter or a digital display, so its
+character boxes are proposed in equal cells), stylized, outlined, curved. Rotation and
+mirroring belong to the orientation, not to attributes. Language and script are separate
+answers: Japanese text can be all kana or all kanji; “from the text” sets the script each
+label's own text shows.
 
 ## Ruby (furigana) boxes
 

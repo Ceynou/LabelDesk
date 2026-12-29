@@ -147,7 +147,7 @@ fn reading_order_follows_conventions_and_manual_fixes_survive() {
     page.annotations.clear();
     // three vertical Japanese columns inside one balloon, created without any order
     let mut bubble = Annotation::new("a-b".into(), Level::Container, &page.page_id, Geometry::Box { x: 100.0, y: 100.0, w: 300.0, h: 300.0, rotation_deg: 0.0 }, "t", "t");
-    bubble.classes.insert("dialogue".into());
+    bubble.classes.insert("story".into());
     page.annotations.push(bubble);
     for (i, x) in [150.0, 330.0, 240.0].iter().enumerate() {
         let mut l = Annotation::new(format!("a-l{i}"), Level::Line, &page.page_id, Geometry::Box { x: *x, y: 120.0, w: 40.0, h: 220.0, rotation_deg: 0.0 }, "t", "t");
@@ -197,7 +197,7 @@ fn quick_review_points_at_missing_fields_and_approves_in_one_action() {
     let needs = assist::needs(page.get(&id).unwrap(), page, &cfg);
     let fields: Vec<&str> = needs.iter().map(|n| n.field).collect();
     assert_eq!(fields, vec!["recognizability", "classes"], "{needs:#?}");
-    assert!(matches!(needs[1].suggestion, Some((Suggest::Class(ref c), _)) if c == "dialogue"), "text type suggested from the balloon");
+    assert!(matches!(needs[1].suggestion, Some((Suggest::Class(ref c), _)) if c == "story"), "text type suggested from the balloon");
     // nothing is invented: approval stops at the first unresolved field
     let err = assist::quick_approve(page, &id, &cfg, "reviewer.b", "t").unwrap_err();
     assert!(err.starts_with("Legibility"), "{err}");
@@ -217,7 +217,7 @@ fn quick_review_points_at_missing_fields_and_approves_in_one_action() {
 fn proposed_characters_are_never_promoted_silently() {
     let (mut s, _d) = sample("promote");
     let mut cfg = s.manifest.config.clone();
-    cfg.level_overrides.push(LevelOverride { class: "dialogue".into(), level: Level::Char, requirement: Requirement::Required });
+    cfg.level_overrides.push(LevelOverride { class: "story".into(), level: Level::Char, requirement: Requirement::Required });
     let page = &mut s.pages[0];
     let id = find(page, "どうして").id.clone();
     let n = assist::needs(page.get(&id).unwrap(), page, &cfg);
@@ -247,7 +247,12 @@ fn queues_metrics_and_sessions() {
     let first: Vec<&str> = steps.iter().filter(|i| i.pass == assist::Pass::LineBoxes).filter_map(|i| s.pages[0].get(i.annotation_id.as_ref().unwrap())).map(|a| a.text()).collect();
     assert_eq!(first.first(), Some(&"その夜"), "reading order: the caption in panel 1 comes first: {first:?}");
     let passes: Vec<assist::Pass> = steps.iter().map(|i| i.pass).collect();
-    assert!(passes.windows(2).all(|w| w[0] <= w[1]), "passes run one after the other");
+    // passes run one after the other; the reading order comes as sub-steps of each level
+    let main: Vec<assist::Pass> = passes.iter().copied().filter(|p| *p != assist::Pass::ReadingOrder).collect();
+    assert!(main.windows(2).all(|w| w[0] <= w[1]), "passes run one after the other");
+    let first_order = passes.iter().position(|p| *p == assist::Pass::ReadingOrder).expect("order steps");
+    assert!(passes[..first_order].contains(&assist::Pass::Panels) || passes[..first_order].contains(&assist::Pass::Containers) || passes[..first_order].contains(&assist::Pass::Regions), "after a level's boxes");
+    assert!(passes[first_order..].contains(&assist::Pass::Legibility), "before the later passes, not all at the end");
     assert_eq!(passes.last(), Some(&assist::Pass::Masks), "masks come last, once everything else is annotated");
     let masked: Vec<&Annotation> = steps.iter().filter(|i| i.pass == assist::Pass::Masks).filter_map(|i| s.pages[0].get(i.annotation_id.as_ref().unwrap())).collect();
     assert!(!masked.is_empty() && masked.iter().all(|a| matches!(a.level, Level::Line | Level::Word | Level::Region)), "only text is masked");
@@ -353,10 +358,27 @@ fn old_text_types_move_to_the_new_ones_and_order_skips_background() {
     s.pages[0].get_mut(&id).unwrap().classes = ["handwritten".to_string()].into_iter().collect();
     assert_eq!(assist::retired_labels(&s.pages[0]), 1);
     assert!(assist::migrate_config(&mut cfg));
-    assert!(cfg.class("handwritten").is_none() && cfg.attributes.iter().any(|a| a == "handwritten") && cfg.class("secondary").is_some());
+    assert!(cfg.class("handwritten").is_none() && cfg.attributes.iter().any(|a| a == "handwritten") && cfg.class("story").is_some());
     assert_eq!(assist::migrate_classes(&mut s.pages[0]), 1);
     let a = s.pages[0].get(&id).unwrap();
     assert!(a.classes.is_empty() && a.attributes.contains("handwritten"));
+    // the fine types of before go under the broad ones, and stay as tags
+    let mut old = a.clone();
+    for (fine, broad, tag) in [("dialogue", "story", "dialogue"), ("signage", "diegetic", "sign"), ("page_number", "paratext", "page_number"), ("secondary", "story", "aside")] {
+        old.classes = [fine.to_string()].into_iter().collect();
+        old.tags.clear();
+        let mut p = PageFile { annotations: vec![old.clone()], ..s.pages[0].clone() };
+        assert_eq!(assist::migrate_classes(&mut p), 1);
+        assert!(p.annotations[0].classes.contains(broad) && p.annotations[0].tags.contains(tag), "{fine}");
+    }
+    let mut old_cfg = cfg.clone();
+    old_cfg.text_classes.insert(0, ClassDef { id: "signage".into(), name: "Signage".into(), color: [1, 1, 1] });
+    old_cfg.level_overrides.push(LevelOverride { class: "signage".into(), level: Level::Char, requirement: Requirement::Required });
+    old_cfg.reading.unordered_classes = vec!["background".into(), "sfx".into(), "page_number".into()];
+    assert!(assist::migrate_config(&mut old_cfg));
+    assert!(old_cfg.class("signage").is_none() && old_cfg.class("diegetic").is_some());
+    assert!(old_cfg.level_overrides.iter().any(|o| o.class == "diegetic"));
+    assert_eq!(old_cfg.reading.unordered_classes, vec!["diegetic", "sfx", "paratext"]);
     // background text, sound effects and page numbers are read outside the order
     let mut bg = a.clone();
     bg.classes = ["sfx".to_string()].into_iter().collect();
@@ -443,4 +465,206 @@ fn fitting_a_character_leaves_furigana_beside_its_line() {
     let l = Annotation::new("l".into(), Level::Line, "p", bx(42.0, 38.0, 26.0, 36.0), "t", "now");
     let (_, lhi) = assist::fit_to_ink(&img, &l, &[], None, 2.0, 1.0).expect("the line grows").bounds();
     assert!(lhi[0] < 72.0, "{lhi:?}");
+}
+
+#[test]
+fn tilted_lines_make_a_tilted_group_and_slanted_charspot_lines_a_rotated_box() {
+    // a rotated box comes back as itself
+    let g = Geometry::Box { x: 100.0, y: 50.0, w: 30.0, h: 200.0, rotation_deg: 5.0 };
+    let back = assist::oriented_box(&g.outline(), 5.0, 0.0).unwrap();
+    let (Geometry::Box { x, y, w, h, rotation_deg }, Geometry::Box { x: x2, y: y2, w: w2, h: h2, .. }) = (&back, &g) else { panic!() };
+    assert!((x - x2).abs() < 0.05 && (y - y2).abs() < 0.05 && (w - w2).abs() < 0.05 && (h - h2).abs() < 0.05 && (*rotation_deg - 5.0).abs() < 1e-9, "{back:?}");
+    // three lines tilted alike: the group follows their tilt
+    let mk = |dx: f64| Annotation::new(format!("l{dx}"), Level::Line, "p", Geometry::Box { x: 100.0 + dx, y: 50.0, w: 30.0, h: 200.0, rotation_deg: 5.0 }, "t", "now");
+    let lines = vec![mk(0.0), mk(-40.0), mk(-80.0)];
+    let group = assist::tilted_group_box(&lines, 2.0).expect("a tilted group");
+    assert!(matches!(group, Geometry::Box { rotation_deg, .. } if (rotation_deg - 5.0).abs() < 1e-9));
+    for l in &lines {
+        for p in l.geometry.outline() {
+            assert!(group.contains(p, 0.5), "holds {p:?}");
+        }
+    }
+    let (lo, hi) = group.bounds();
+    assert!(group.area() < (hi[0] - lo[0]) * (hi[1] - lo[1]) * 0.95, "tighter than an upright box");
+    // upright lines keep an upright group
+    let up: Vec<Annotation> = [0.0, -40.0].iter().map(|dx| Annotation::new("u".into(), Level::Line, "p", Geometry::Box { x: 100.0 + dx, y: 50.0, w: 30.0, h: 200.0, rotation_deg: 0.0 }, "t", "now")).collect();
+    assert!(assist::tilted_group_box(&up, 2.0).is_none());
+    // characters running down and to the right: the line's box leans along them
+    let chars: Vec<[f64; 4]> = (0..8).map(|i| { let (cx, cy) = (100.0 + i as f64 * 3.0, 50.0 + i as f64 * 30.0); [cx - 12.0, cy - 12.0, cx + 12.0, cy + 12.0] }).collect();
+    let deg = crate::ai::line_tilt(&chars, true).expect("a clear slant");
+    let pts: Vec<crate::geom::P> = chars.iter().flat_map(|c| [[c[0], c[1]], [c[2], c[1]], [c[2], c[3]], [c[0], c[3]]]).collect();
+    let b = assist::oriented_box(&pts, deg, 1.0).unwrap();
+    let upright = assist::oriented_box(&pts, 0.0, 1.0).unwrap();
+    assert!(b.area() < upright.area() * 0.8, "the leaning box is tighter: {} vs {}", b.area(), upright.area());
+    assert!(crate::ai::line_tilt(&[[0.0, 0.0, 10.0, 10.0], [0.0, 20.0, 10.0, 30.0], [0.0, 40.0, 10.0, 50.0]], true).is_none(), "a straight column is not slanted");
+}
+
+#[test]
+fn a_region_can_outline_its_lines() {
+    let (mut s, _d) = sample("outline");
+    let page = &mut s.pages[0];
+    let pid = page.page_id.clone();
+    let mut region = Annotation::new("r".into(), Level::Region, &pid, Geometry::Box { x: 300.0, y: 300.0, w: 100.0, h: 200.0, rotation_deg: 0.0 }, "t", "now");
+    region.parent = None;
+    page.annotations.push(region.clone());
+    // three columns of different lengths
+    for (k, len) in [200.0, 120.0, 60.0].iter().enumerate() {
+        let mut l = Annotation::new(format!("c{k}"), Level::Line, &pid, Geometry::Box { x: 370.0 - k as f64 * 35.0, y: 300.0, w: 28.0, h: *len, rotation_deg: 0.0 }, "t", "now");
+        l.parent = Some("r".into());
+        page.annotations.push(l);
+    }
+    let poly = assist::outline_lines(page, &region, 3.0).expect("a polygon");
+    let Geometry::Polygon { points } = &poly else { panic!() };
+    assert!(points.len() >= 6, "steps: {points:?}");
+    for l in page.annotations.iter().filter(|a| a.parent.as_deref() == Some("r")) {
+        for p in l.geometry.outline() {
+            assert!(poly.contains(p, 0.6), "holds {} at {p:?}", l.id);
+        }
+    }
+    assert!(!poly.contains([310.0, 490.0], 0.0), "the empty corner is left out");
+    // equal columns: the box is as good
+    for k in 0..3 {
+        if let Some(l) = page.get_mut(&format!("c{k}")) {
+            l.geometry = Geometry::Box { x: 370.0 - k as f64 * 35.0, y: 300.0, w: 28.0, h: 200.0, rotation_deg: 0.0 };
+        }
+    }
+    assert!(assist::outline_lines(page, &region, 3.0).is_none());
+}
+
+#[test]
+fn boxes_of_every_level_and_the_order_of_every_parent_are_reviewed_one_by_one() {
+    let (s, _d) = sample("passes");
+    let cfg = s.manifest.config.clone();
+    let page = &s.pages[0];
+    let wf = assist::Workflow::default();
+    let steps = assist::page_steps(page, &cfg, &wf.order(), None, false, false);
+    for (pass, level) in [(assist::Pass::Panels, Level::Panel), (assist::Pass::Containers, Level::Container)] {
+        let items: Vec<&String> = steps.iter().filter(|i| i.pass == pass).filter_map(|i| i.annotation_id.as_ref()).collect();
+        let n = page.annotations.iter().filter(|a| a.level == level).count();
+        assert_eq!(items.len(), n, "{pass:?}: every box gets its own step");
+        assert!(steps.iter().any(|i| i.pass == pass && i.annotation_id.is_none()), "after the page step for drawing and grouping");
+    }
+    let parents: Vec<&String> = steps.iter().filter(|i| i.pass == assist::Pass::ReadingOrder).filter_map(|i| i.annotation_id.as_ref()).collect();
+    assert!(!parents.is_empty());
+    for p in &parents {
+        assert!(assist::ordered_children(page, &cfg, Some(p)).len() >= 2, "a parent with something to order");
+    }
+}
+
+#[test]
+fn shapes_turn_and_panels_take_shapes_out() {
+    // turning a box changes its rotation; a quadrilateral turns around its centre
+    let b = Geometry::Box { x: 0.0, y: 0.0, w: 20.0, h: 40.0, rotation_deg: 179.5 };
+    assert!(matches!(assist::rotate_shape(&b, 1.0), Geometry::Box { rotation_deg, .. } if (rotation_deg + 179.5).abs() < 1e-9));
+    let q = Geometry::Quad { points: [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]] };
+    let Geometry::Quad { points } = assist::rotate_shape(&q, 90.0) else { panic!() };
+    assert!((points[0][0] - 10.0).abs() < 0.01 && points[0][1].abs() < 0.01, "{points:?}");
+    // an area minus a panel overlapping its right side: an L-free rectangle that stops at it
+    let area = Geometry::Box { x: 0.0, y: 0.0, w: 400.0, h: 300.0, rotation_deg: 0.0 };
+    let right = Geometry::Box { x: 300.0, y: -50.0, w: 200.0, h: 400.0, rotation_deg: 0.0 };
+    let cut = assist::carve(&area, std::slice::from_ref(&right)).unwrap();
+    let (lo, hi) = cut.bounds();
+    assert!(lo[0].abs() < 1.5 && (hi[0] - 300.0).abs() < 1.5 && lo[1].abs() < 1.5 && (hi[1] - 300.0).abs() < 1.5, "{lo:?} {hi:?}");
+    assert!(matches!(cut, Geometry::Box { .. }), "a rectangle stays a box: {cut:?}");
+    // a panel in one corner: an L-shaped polygon with few corners
+    let corner = Geometry::Box { x: 250.0, y: 200.0, w: 200.0, h: 200.0, rotation_deg: 0.0 };
+    let l = assist::carve(&area, std::slice::from_ref(&corner)).unwrap();
+    let Geometry::Polygon { points } = &l else { panic!("{l:?}") };
+    assert!(points.len() <= 8, "straight edges stay straight: {points:?}");
+    assert!(l.contains([100.0, 250.0], 0.0) && !l.contains([300.0, 250.0], 0.0));
+    assert!((l.area() - (400.0 * 300.0 - 150.0 * 100.0)).abs() < 1500.0, "{}", l.area());
+    // nothing overlapping: the area as it is; everything covered: nothing
+    assert_eq!(assist::carve(&area, &[Geometry::Box { x: 900.0, y: 900.0, w: 5.0, h: 5.0, rotation_deg: 0.0 }]), Some(area.clone()));
+    assert!(assist::carve(&area, &[Geometry::Box { x: -10.0, y: -10.0, w: 500.0, h: 400.0, rotation_deg: 0.0 }]).is_none());
+}
+
+#[test]
+fn a_line_can_outline_its_character_boxes_and_char_passes_are_optional() {
+    let (mut s, _d) = sample("outline-chars");
+    let page = &mut s.pages[0];
+    let pid = page.page_id.clone();
+    let mut line = Annotation::new("L".into(), Level::Line, &pid, Geometry::Box { x: 100.0, y: 100.0, w: 40.0, h: 120.0, rotation_deg: 0.0 }, "t", "now");
+    line.transcription = Some(Transcription { text: "あいう".into(), writing_mode: WritingMode::VerticalRl, ..Default::default() });
+    page.annotations.push(line.clone());
+    // a wide character between two narrow ones
+    for (k, (x, w)) in [(110.0, 20.0), (100.0, 40.0), (112.0, 16.0)].iter().enumerate() {
+        let mut c = Annotation::new(format!("c{k}"), Level::Char, &pid, Geometry::Box { x: *x, y: 100.0 + k as f64 * 40.0, w: *w, h: 40.0, rotation_deg: 0.0 }, "t", "now");
+        c.parent = Some("L".into());
+        page.annotations.push(c);
+    }
+    let poly = assist::outline_chars(page, &line, 1.0).expect("a polygon");
+    assert!(poly.contains([120.0, 160.0], 0.0) && !poly.contains([102.0, 110.0], 0.0), "steps with the characters: {poly:?}");
+    // the character passes are there, off unless chosen
+    let wf = assist::Workflow::default();
+    assert!(!wf.passes.contains(&assist::Pass::CharShapes) && !wf.passes.contains(&assist::Pass::MissingChars));
+    let mut old = wf.clone();
+    old.known = 14;
+    old.upgrade();
+    assert!(!old.passes.contains(&assist::Pass::CharShapes), "an older workflow does not switch them on");
+    let mut on = wf.clone();
+    on.passes.extend([assist::Pass::MissingChars, assist::Pass::CharShapes]);
+    let cfg = s.manifest.config.clone();
+    let steps = assist::page_steps(&s.pages[0], &cfg, &on.order(), None, false, false);
+    assert!(steps.iter().any(|i| i.pass == assist::Pass::MissingChars && i.annotation_id.is_none()));
+    let shapes = steps.iter().filter(|i| i.pass == assist::Pass::CharShapes).count();
+    assert_eq!(shapes, s.pages[0].annotations.iter().filter(|a| a.level == Level::Char).count(), "every character box gets a step");
+}
+
+#[test]
+fn lower_levels_take_on_what_was_set_on_their_parents() {
+    let (mut s, _d) = sample("inherit");
+    let page = &mut s.pages[0];
+    let line_id = find(page, "いらっしゃいませ").id.clone();
+    let region_id = {
+        let line = page.get(&line_id).unwrap().clone();
+        let mut r = Annotation::new("R".into(), Level::Region, &page.page_id, line.geometry.clone(), "t", "now");
+        r.parent = line.parent.clone();
+        r.transcription = Some(Transcription { text: String::new(), language: Some("en".into()), script: Some("Latn".into()), ..Default::default() });
+        page.annotations.push(r);
+        page.get_mut(&line_id).unwrap().parent = Some("R".into());
+        "R".to_string()
+    };
+    let mut c = Annotation::new("C".into(), Level::Char, &page.page_id, page.get(&line_id).unwrap().geometry.clone(), "t", "now");
+    c.parent = Some(line_id.clone());
+    c.transcription = Some(Transcription { text: "い".into(), language: Some("ja".into()), ..Default::default() });
+    page.annotations.push(c);
+    page.get_mut(&line_id).unwrap().checks.clear();
+    // not confirmed on the region yet: a default does not overwrite the lines
+    assist::inherit(page, "you", "now");
+    assert_eq!(page.get(&line_id).unwrap().transcription.as_ref().unwrap().language.as_deref(), Some("ja"));
+    // confirmed on the region: its lines and their characters take it
+    assist::set_check(page.get_mut(&region_id).unwrap(), "language", CheckState::Confirmed, "you", "now", "set by hand", false);
+    assist::set_check(page.get_mut(&region_id).unwrap(), "script", CheckState::Confirmed, "you", "now", "set by hand", false);
+    assist::inherit(page, "you", "now");
+    let line = page.get(&line_id).unwrap();
+    assert_eq!(line.transcription.as_ref().unwrap().script.as_deref(), Some("Latn"));
+    assert!(line.checks["script"].source.starts_with(assist::INHERITED) && line.checks["script"].state == CheckState::Confirmed);
+    let chars: Vec<&Annotation> = page.annotations.iter().filter(|c| c.parent.as_deref() == Some(line_id.as_str())).collect();
+    assert!(!chars.is_empty() && chars.iter().all(|c| c.transcription.as_ref().unwrap().language.as_deref() == Some("en")), "down to the characters");
+    // a line set by hand keeps its own value
+    let l = page.get_mut(&line_id).unwrap();
+    l.transcription.as_mut().unwrap().language = Some("ja".into());
+    assist::set_check(l, "language", CheckState::Confirmed, "you", "now", "set by hand", false);
+    assist::inherit(page, "you", "now");
+    assert_eq!(page.get(&line_id).unwrap().transcription.as_ref().unwrap().language.as_deref(), Some("ja"));
+}
+
+#[test]
+fn characters_are_suggested_their_lines_reading_and_lines_link_without_a_box() {
+    let (mut s, _d) = sample("char-text");
+    let page = &mut s.pages[0];
+    let sign = find(page, "喫茶店").id.clone();
+    let chars: Vec<String> = assist::chars_of(page, &sign).iter().map(|c| c.id.clone()).collect();
+    assert_eq!(chars.len(), 3);
+    let second = page.get(&chars[1]).unwrap().clone();
+    assert_eq!(assist::char_text_from_line(page, &second).as_deref(), Some("茶"));
+    // linking two lines as one text
+    let a = find(page, "どうして").id.clone();
+    let b = find(page, "いらっしゃいませ").id.clone();
+    assert_eq!(assist::link_lines(page, &[b.clone(), a.clone()]), 1);
+    let chain = assist::linked_text(page, &b);
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain, assist::linked_text(page, &a), "the same text from either end");
+    assist::unlink_lines(page, &[a.clone()]);
+    assert_eq!(assist::linked_text(page, &b).len(), 1);
 }

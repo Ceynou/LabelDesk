@@ -116,7 +116,7 @@ impl App {
                 cfg.level_overrides.remove(i);
             }
             if ui.small_button("+ Rule for a class").clicked() {
-                cfg.level_overrides.push(LevelOverride { class: "signage".into(), level: Level::Char, requirement: Requirement::Required });
+                cfg.level_overrides.push(LevelOverride { class: "diegetic".into(), level: Level::Char, requirement: Requirement::Required });
             }
 
             ui.separator();
@@ -180,13 +180,7 @@ impl App {
             if let Some(i) = drop {
                 cfg.text_classes.remove(i);
             }
-            let missing: Vec<_> = PUBLISHING_CLASSES.iter().filter(|(id, _, _)| !cfg.text_classes.iter().any(|c| c.id == *id)).collect();
-            if !missing.is_empty() && ui.small_button("+ Publishing classes (title, credits, page number)").on_hover_text("For text about the book rather than in the story: titles, author, publisher, edition, copyright, translated titles, page numbers").clicked() {
-                for (id, name, color) in missing {
-                    let at = cfg.text_classes.iter().position(|c| c.id == "other").unwrap_or(cfg.text_classes.len());
-                    cfg.text_classes.insert(at, ClassDef { id: id.to_string(), name: name.to_string(), color: *color });
-                }
-            }
+            ui.label(RichText::new("For more precision inside a type, use tags (offered on each label: dialogue, thought, narration…; sign, screen, poster…; title, credits, page number).").color(MUTED).size(11.0));
             if ui.small_button("+ Class").clicked() {
                 let n = cfg.text_classes.len();
                 cfg.text_classes.push(ClassDef { id: format!("class_{n}"), name: format!("Class {n}"), color: [180, 180, 190] });
@@ -194,7 +188,7 @@ impl App {
             let retired: usize = self.pages().iter().map(crate::assist::retired_labels).sum();
             let old_types = cfg.text_classes.iter().any(|c| RETIRED_CLASSES.iter().any(|r| r.0 == c.id));
             if retired > 0 || old_types {
-                ui.label(RichText::new("Handwritten is now an attribute; Decorative became Background text and Screen / interface became Secondary text.").color(WARN).size(11.5));
+                ui.label(RichText::new("This project uses the older, finer text types. They now go under four broad ones: Dialogue, Thought, Narration and Secondary text → Story text; Signage, Background text, Screen and Decorative → Diegetic (in-world text); Title, Credits and Page number → Titles & publishing. Each label keeps its old type as a tag, and Handwritten becomes an attribute.").color(WARN).size(11.5));
                 if ui.button(format!("Update to the new text types ({retired} label(s))")).on_hover_text("Saved with the settings; one undo step per page").clicked() {
                     crate::assist::migrate_config(&mut cfg);
                     self.dialogs.migrate_types = true;

@@ -24,8 +24,6 @@ pub enum JobKind {
     RecognizeImage { annotation_id: String, image: Arc<image::RgbaImage>, quad: [P; 4], target_size: [u32; 2] },
     /// AnimeText: text blocks of the page.
     Blocks,
-    /// Koharu text masks: which pixels are text.
-    TextMask,
     /// charspot on text blocks: lines with their characters inside each block.
     ReadBlocks { blocks: Vec<(String, [P; 4])> },
     /// charspot on one line: its characters (and its text when it has none).
@@ -50,7 +48,6 @@ impl JobKind {
     pub fn zoo_model(&self, reader: Reader) -> Option<ZooId> {
         match self {
             JobKind::Blocks => Some(ZooId::AnimeText),
-            JobKind::TextMask => Some(ZooId::KoharuTextMask),
             JobKind::TextCheck { .. } => Some(ZooId::ModernBertChar),
             JobKind::ReadBlocks { .. } | JobKind::Characters { .. } => Some(ZooId::Charspot),
             JobKind::Recognize { .. } | JobKind::RecognizeImage { .. } | JobKind::SecondReading { .. } if reader == Reader::Charspot => Some(ZooId::Charspot),
@@ -93,7 +90,6 @@ pub struct Worker {
 pub struct ZooCache {
     anime: Option<(zoo::Options, zoo::AnimeText)>,
     charspot: Option<(zoo::Options, zoo::Charspot)>,
-    mask: Option<(zoo::Options, zoo::KoharuTextMask)>,
     check: Option<(zoo::Options, crate::textcheck::TextChecker)>,
 }
 
@@ -272,6 +268,28 @@ fn prediction_single(quad: [P; 4], text: String, score: f64) -> Prediction {
     Prediction { index: 0, quad, text, recognition_score: Some((score * 1e4).round() / 1e4), status: PredictionStatus::Alternative, ..Default::default() }
 }
 
+/// The slant of a line from its characters' centres, in degrees, when it is clear (at least
+/// three characters, 1° or more): the angle of a box frame that runs along it.
+pub fn line_tilt(boxes: &[[f64; 4]], vertical: bool) -> Option<f64> {
+    if boxes.len() < 3 {
+        return None;
+    }
+    let pts: Vec<(f64, f64)> = boxes.iter().map(|b| {
+        let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+        if vertical { (cy, cx) } else { (cx, cy) }
+    }).collect();
+    // least squares: across = slope * along + c
+    let n = pts.len() as f64;
+    let (ma, mc) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    let var = pts.iter().map(|p| (p.0 - ma).powi(2)).sum::<f64>();
+    if var < 1e-6 {
+        return None;
+    }
+    let slope = pts.iter().map(|p| (p.0 - ma) * (p.1 - mc)).sum::<f64>() / var;
+    let deg = if vertical { -slope.atan().to_degrees() } else { slope.atan().to_degrees() };
+    (deg.abs() >= 1.0 && deg.abs() <= 30.0).then_some(deg)
+}
+
 pub fn box_quad(b: &[f64; 4]) -> [P; 4] {
     [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]].map(|p| [geom::r2(p[0]), geom::r2(p[1])])
 }
@@ -294,7 +312,7 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
     }
     let img = crate::util::open_image(&job.image_path)?.to_rgba8();
     let mut predictions = Vec::new();
-    let mut mask = None;
+    let mask = None;
     let (model, mut config, scope) = match &job.kind {
         JobKind::Blocks => {
             let m = cached!(cache.anime, o, zoo::AnimeText, ZooId::AnimeText, ready);
@@ -302,15 +320,6 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
                 predictions.push(Prediction { index: i, quad: box_quad(&f.bbox), detection_score: Some(r4(f.score)), level: Some(Level::Region), label: Some(f.label), ..Default::default() });
             }
             (m.model.clone(), m.config(), RunScope::Page)
-        }
-        JobKind::TextMask => {
-            let m = cached!(cache.mask, o, zoo::KoharuTextMask, ZooId::KoharuTextMask, ready);
-            let mk = m.mask(&img)?;
-            let set = mk.pixels().filter(|p| p[0] > 0).count();
-            let mut c = m.config();
-            c.insert("text_pixels".into(), (set as u64).into());
-            mask = Some(Arc::new(mk));
-            (m.model.clone(), c, RunScope::Page)
         }
         JobKind::ReadBlocks { blocks } => {
             let m = cached!(cache.charspot, o, zoo::Charspot, ZooId::Charspot, ready);
@@ -328,12 +337,20 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
                         b = [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[2]), b[3].max(c[3])];
                     }
                     let lb = [b[0] + off[0] - 1.0, b[1] + off[1] - 1.0, b[2] + off[0] + 1.0, b[3] + off[1] + 1.0];
+                    // a slanted line gets a box along it
+                    let tilted = line_tilt(line.iter().map(|&k| chars[k].bbox).collect::<Vec<_>>().as_slice(), vertical).and_then(|deg| {
+                        let pts: Vec<P> = line.iter().flat_map(|&k| {
+                            let c = chars[k].bbox;
+                            [[c[0] + off[0], c[1] + off[1]], [c[2] + off[0], c[1] + off[1]], [c[2] + off[0], c[3] + off[1]], [c[0] + off[0], c[3] + off[1]]]
+                        }).collect();
+                        crate::assist::oriented_box(&pts, deg, 1.0).and_then(|g| g.corners())
+                    });
                     let text: String = line.iter().map(|&k| chars[k].text.as_str()).collect();
                     let score = line.iter().map(|&k| chars[k].score).sum::<f64>() / line.len() as f64;
                     let line_index = i;
                     predictions.push(Prediction {
                         index: i,
-                        quad: box_quad(&lb),
+                        quad: tilted.map(|q| q.map(|p| [geom::r2(p[0]), geom::r2(p[1])])).unwrap_or_else(|| box_quad(&lb)),
                         text,
                         recognition_score: Some(r4(score)),
                         level: Some(Level::Line),
@@ -503,6 +520,7 @@ pub fn apply_run(page: &mut PageFile, mut run: InferenceRun, cfg: &ProjectConfig
             let id = annotation_id.clone();
             if let (Some(p), Some(a)) = (run.predictions.get_mut(0), page.annotations.iter_mut().find(|a| a.id == id)) {
                 p.annotation_id = Some(id.clone());
+                refresh_own_reading(a, &p.text, &run.model.name, &author, &now, &run.id);
                 res.alternatives += propose_text(a, &p.text, &author, &now, &run.id, cfg, &p.quad);
                 if res.alternatives == 0 && !p.text.is_empty() {
                     p.status = PredictionStatus::Proposed;
@@ -563,7 +581,11 @@ pub fn apply_run(page: &mut PageFile, mut run: InferenceRun, cfg: &ProjectConfig
         };
         let clash = page.annotations.iter().any(|a| {
             let same_family = level != Level::Char || a.parent == parent;
-            same_family && (clashes_with(level, a.level) || (p.level.is_none() && a.level == Level::Region)) && overlap(a.geometry.bounds(), b) > 0.5
+            // what this very run added only blocks a true duplicate (a stray small box of the
+            // same run lying inside a line must not drop that line)
+            let ours = a.provenance.ai.as_ref().is_some_and(|x| x.run_id == run.id);
+            let o = if ours { geom::iou(a.geometry.bounds(), b) } else { overlap(a.geometry.bounds(), b) };
+            same_family && (clashes_with(level, a.level) || (p.level.is_none() && a.level == Level::Region)) && o > 0.5
         });
         if clash {
             let pr = &mut run.predictions[i];
@@ -633,6 +655,25 @@ pub fn apply_run(page: &mut PageFile, mut run: InferenceRun, cfg: &ProjectConfig
     res
 }
 
+/// The same model reading a line again (after its box was fixed) replaces its own earlier
+/// reading, as long as nobody edited or approved it; the earlier reading stays as an alternative.
+fn refresh_own_reading(a: &mut Annotation, text: &str, model: &str, author: &str, now: &str, run_id: &str) {
+    let own = a.provenance.ai.as_ref().is_some_and(|x| x.model == model);
+    let untouched = matches!(a.provenance.fields.get("transcription"), Some(FieldState::Proposed));
+    let approved = a.review.approvals.iter().any(|x| x.invalidated.is_none()) || a.review.gold.is_some();
+    if !own || !untouched || approved || text.is_empty() || a.text() == text {
+        return;
+    }
+    let Some(t) = a.transcription.as_mut() else { return };
+    let old = std::mem::replace(&mut t.text, text.to_string());
+    if !old.is_empty() && !t.alternatives.iter().any(|x| x.text == old) {
+        t.alternatives.push(Alternative { text: old, by: author.into(), at: now.into(), note: format!("earlier reading, replaced by run {run_id}") });
+    }
+    t.alternatives.retain(|x| x.text != text);
+    a.modified = Stamp { by: author.into(), at: now.into() };
+    a.revision += 1;
+}
+
 /// Fill an empty transcription with `text` as a proposal, or offer it as an alternative.
 /// Returns 1 when it became an alternative.
 fn propose_text(a: &mut Annotation, text: &str, author: &str, now: &str, run_id: &str, cfg: &ProjectConfig, quad: &[P; 4]) -> usize {
@@ -666,9 +707,12 @@ fn fit_line_text(page: &mut PageFile, run: &mut InferenceRun, author: &str, now:
     if idx.is_empty() {
         return;
     }
-    page.annotations.retain(|c| !(c.level == Level::Char && c.parent.as_deref() == Some(id.as_str()) && crate::assist::untouched_proposal(c)));
+    // the line's character boxes nobody touched make way for the new ones
+    let untouched_ai = |c: &Annotation| c.provenance.origin == Origin::Ai && c.review.state == ReviewState::AiProposed && matches!(c.provenance.fields.get("geometry"), Some(FieldState::Proposed) | None);
+    page.annotations.retain(|c| !(c.level == Level::Char && c.parent.as_deref() == Some(id.as_str()) && (crate::assist::untouched_proposal(c) || untouched_ai(c))));
     let model_text: String = idx.iter().map(|&i| run.predictions[i].text.as_str()).collect();
     let Some(line) = page.annotations.iter_mut().find(|a| a.id == id) else { return };
+    refresh_own_reading(line, &model_text, &run.model.name, author, now, &run.id);
     let own: Vec<String> = line.text().graphemes(true).filter(|g| !g.trim().is_empty()).map(|s| s.to_string()).collect();
     if !own.is_empty() && own.len() == idx.len() {
         for (k, &i) in idx.iter().enumerate() {

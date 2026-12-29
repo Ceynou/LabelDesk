@@ -523,7 +523,13 @@ impl App {
                     (q, [w, h])
                 }
             };
-            self.ai_job(page, ai::JobKind::Recognize { annotation_id: a.id, quad, target_size: size, rectified: true });
+            // charspot reads a line together with its character boxes, so both are redone
+            let kind = if self.cfg().model.reader == Reader::Charspot && matches!(a.level, Level::Line | Level::Word) {
+                ai::JobKind::Characters { annotation_id: a.id, quad, target_size: size, rectified: true }
+            } else {
+                ai::JobKind::Recognize { annotation_id: a.id, quad, target_size: size, rectified: true }
+            };
+            self.ai_job(page, kind);
         }
     }
 

@@ -235,7 +235,8 @@ impl App {
             for c in &cfg.text_classes {
                 let on = a.classes.contains(&c.id);
                 let b = egui::Button::selectable(on, RichText::new(&c.name).size(12.0)).corner_radius(9.0);
-                let r = ui.add(b);
+                let hint = class_hint(&c.id);
+                let r = if hint.is_empty() { ui.add(b) } else { ui.add(b).on_hover_text(hint) };
                 if on {
                     ui.painter().rect_stroke(r.rect, 9.0, Stroke::new(1.5, rgb(c.color)), egui::StrokeKind::Inside);
                 }
@@ -248,12 +249,33 @@ impl App {
                 }
             }
         });
+        // more precision inside the chosen type, as tags
+        let offered: Vec<&str> = CLASS_TAGS.iter().filter(|(c, _)| a.classes.contains(*c)).flat_map(|(_, t)| t.iter().copied()).collect();
+        if !offered.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Tags").color(MUTED).size(11.5)).on_hover_text("Optional precision inside the text type; any other tag can be typed below");
+                for t in offered {
+                    let mut on = a.tags.contains(t);
+                    if ui.toggle_value(&mut on, RichText::new(t.replace('_', " ")).size(11.5)).changed() {
+                        if on {
+                            a.tags.insert(t.to_string());
+                        } else {
+                            a.tags.remove(t);
+                        }
+                    }
+                }
+            });
+        }
         if !cfg.attributes.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Attributes").color(MUTED).size(11.5));
                 for at in &cfg.attributes {
                     let mut on = a.attributes.contains(at);
-                    if ui.toggle_value(&mut on, RichText::new(at).size(11.5)).changed() {
+                    let label = if at == "monospace" { "equal width (monospace)".to_string() } else { at.clone() };
+                    let r = ui.toggle_value(&mut on, RichText::new(label).size(11.5));
+                    let hint = attribute_hint(at);
+                    let r = if hint.is_empty() { r } else { r.on_hover_text(hint) };
+                    if r.changed() {
                         if on {
                             a.attributes.insert(at.clone());
                         } else {
@@ -285,7 +307,7 @@ impl App {
         }
         let user = self.user();
         if let Some(t) = &mut a.transcription {
-            let out = TextEdit::multiline(&mut t.text).font(FontId::proportional(19.0)).desired_rows(2).desired_width(f32::INFINITY).hint_text("Exact visible text").show(ui);
+            let out = TextEdit::multiline(&mut t.text).id_salt(("inspector-transcription", a.id.clone())).font(FontId::proportional(19.0)).desired_rows(2).desired_width(f32::INFINITY).hint_text("Exact visible text").show(ui);
             if let Some(cr) = out.cursor_range {
                 let (x, y) = (cr.primary.index.0, cr.secondary.index.0);
                 self.text_sel = (x != y).then(|| (x.min(y), x.max(y)));
@@ -333,27 +355,29 @@ impl App {
                     for l in cfg.languages.iter().take(5) {
                         if ui.small_button(l).clicked() {
                             t.language = Some(l.clone());
-                            t.script = Some(match l.as_str() {
-                                "ja" => "Jpan",
-                                "ko" => "Hang",
-                                "zh" | "zh-Hans" => "Hans",
-                                "zh-Hant" => "Hant",
-                                "ar" | "fa" => "Arab",
-                                "he" => "Hebr",
-                                "th" => "Thai",
-                                "ru" | "uk" => "Cyrl",
-                                _ => "Latn",
-                            }
-                            .into());
                         }
                     }
                 });
                 ui.end_row();
+                // the writing system, on its own: Japanese can be all kana, or all kanji
                 ui.label(RichText::new("Script").color(MUTED));
-                let mut sc = t.script.clone().unwrap_or_default();
-                if ui.add(TextEdit::singleline(&mut sc).desired_width(60.0).hint_text("Jpan")).changed() {
-                    t.script = (!sc.trim().is_empty()).then(|| sc.trim().to_string());
-                }
+                ui.horizontal_wrapped(|ui| {
+                    let mut sc = t.script.clone().unwrap_or_default();
+                    if ui.add(TextEdit::singleline(&mut sc).desired_width(60.0).hint_text("Jpan")).changed() {
+                        t.script = (!sc.trim().is_empty()).then(|| sc.trim().to_string());
+                    }
+                    let detected = crate::assist::detect_script(&t.text).1;
+                    if let Some(d) = detected.filter(|d| t.script.as_deref() != Some(*d)) {
+                        if ui.small_button(format!("{d} (from the text)")).on_hover_text(super::review_mode::script_name(d)).clicked() {
+                            t.script = Some(d.to_string());
+                        }
+                    }
+                    for s in ["Jpan", "Hira", "Kana", "Hani", "Latn"] {
+                        if ui.small_button(s).on_hover_text(super::review_mode::script_name(s)).clicked() {
+                            t.script = Some(s.to_string());
+                        }
+                    }
+                });
                 ui.end_row();
                 ui.label(RichText::new("Writing").color(MUTED));
                 egui::ComboBox::from_id_salt("wm").width(200.0).selected_text(t.writing_mode.name()).show_ui(ui, |ui| {

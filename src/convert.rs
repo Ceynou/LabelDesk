@@ -1,9 +1,9 @@
 //! Converting models so LabelDesk can run them.
 //!
-//! * **PyTorch → ONNX** (Koharu text masks and the text check model, which ship as safetensors
-//!   only): in the Python environment set in the Models window, LabelDesk installs PyTorch
-//!   (processor build) and what the exporter needs (Hi-SAM's code at a fixed commit for the text
-//!   masks), and runs `convert/export_koharu.py` or `convert/export_modernbert.py`.
+//! * **PyTorch → ONNX** (BiRefNet text masks and the text check model, which ship as
+//!   safetensors only): in the Python environment set in the Models window, LabelDesk installs
+//!   PyTorch (processor build) and what the exporter needs, and runs `convert/export_birefnet.py`
+//!   or `convert/export_modernbert.py`.
 //! * **ONNX → ncnn** with pnnx, for the graphics card.
 //!
 //! A conversion runs in the background and writes a log; when it ends, `conversion.json` next to
@@ -17,10 +17,8 @@ use std::sync::{Arc, Mutex};
 use crate::runtime::{self, Component};
 use crate::zoo::{self, ZooId};
 
-pub const EXPORT_SCRIPT: &str = include_str!("../convert/export_koharu.py");
 pub const EXPORT_BERT: &str = include_str!("../convert/export_modernbert.py");
 pub const EXPORT_BIREFNET: &str = include_str!("../convert/export_birefnet.py");
-pub const HISAM_COMMIT: &str = "69009434d4dba5541f228d8f5acb0754c333d417";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -251,26 +249,6 @@ fn ensure_python(id: ZooId, o: &zoo::Options, state: &Mutex<State>, cancel: &std
     Ok(py)
 }
 
-/// Hi-SAM's code at the fixed commit, downloaded once.
-fn ensure_hisam(state: &Mutex<State>) -> Result<PathBuf, String> {
-    let root = runtime::data_dir().join("converter").join(format!("Hi-SAM-{HISAM_COMMIT}"));
-    if root.join("hi_sam").join("modeling").join("build.py").exists() {
-        return Ok(root);
-    }
-    let url = format!("https://github.com/ymy-k/Hi-SAM/archive/{HISAM_COMMIT}.zip");
-    let zip = runtime::data_dir().join("downloads").join("hi-sam.zip");
-    say(state, "Downloading Hi-SAM's code (the text mask model's own code)");
-    let sha = runtime::download(&url, &zip, None, &Mutex::new(runtime::Progress::default()))?;
-    say(state, format!("Hi-SAM archive SHA-256 {sha}"));
-    runtime::unpack(&zip, &runtime::data_dir().join("converter"))?;
-    let _ = std::fs::remove_file(&zip);
-    if root.join("hi_sam").exists() {
-        Ok(root)
-    } else {
-        Err("Hi-SAM's code was downloaded but not where expected".into())
-    }
-}
-
 fn ensure_component(c: Component, state: &Mutex<State>) -> Result<PathBuf, String> {
     if let Some(p) = runtime::locate(c, None) {
         if runtime::probe(c, &p).is_ok() {
@@ -317,7 +295,7 @@ fn convert(id: ZooId, target: Target, o: &zoo::Options, state: &Mutex<State>, ca
         let (name, text) = match id {
             ZooId::ModernBertChar => ("export_modernbert.py", EXPORT_BERT),
             ZooId::BiRefNet => ("export_birefnet.py", EXPORT_BIREFNET),
-            _ => ("export_koharu.py", EXPORT_SCRIPT),
+            _ => return Err(format!("{} has no PyTorch converter", id.name())),
         };
         let script = runtime::data_dir().join("converter").join(name);
         std::fs::create_dir_all(script.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -338,11 +316,7 @@ fn convert(id: ZooId, target: Target, o: &zoo::Options, state: &Mutex<State>, ca
                 c.arg("--weights").arg(&weights).arg("--config").arg(source("config")?).arg("--rtd").arg(source("rtd_head")?);
                 serde_json::json!({"exporter": "export_modernbert.py", "implementation": "plain PyTorch, compared with transformers when installed", "precision": "float32", "outputs": ["target_logp", "top_logp", "top_ids", "rtd"]})
             }
-            _ => {
-                let root = ensure_hisam(state)?;
-                c.arg("textmask").arg("--weights").arg(&weights).arg("--hi-sam-root").arg(&root);
-                serde_json::json!({"exporter": "export_koharu.py textmask", "hi_sam_commit": HISAM_COMMIT, "attention": "computed in slices"})
-            }
+            _ => serde_json::Value::Null,
         };
         c.arg("--out").arg(&part);
         let _ = std::fs::remove_file(&part);

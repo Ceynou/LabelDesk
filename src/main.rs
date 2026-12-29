@@ -103,13 +103,12 @@ fn main() -> eframe::Result<()> {
             "--convert" => {
                 let id = match args.next().as_deref() {
                     Some("animetext") => zoo::ZooId::AnimeText,
-                    Some("textmask") => zoo::ZooId::KoharuTextMask,
                     Some("hayai") => zoo::ZooId::HayaiSeg,
                     Some("hayai-l") => zoo::ZooId::HayaiSegL,
                     Some("birefnet") => zoo::ZooId::BiRefNet,
                     Some("textcheck") => zoo::ZooId::ModernBertChar,
                     _ => {
-                        eprintln!("--convert animetext|textmask|hayai|hayai-l|birefnet|textcheck [onnx|ncnn]");
+                        eprintln!("--convert animetext|hayai|hayai-l|birefnet|textcheck [onnx|ncnn]");
                         std::process::exit(2);
                     }
                 };
@@ -143,7 +142,7 @@ fn main() -> eframe::Result<()> {
             "-h" | "--help" => {
                 println!(
                     "LabelDesk: comic OCR annotation.\n\nUsage: labeldesk [project-folder] [--screenshot out.png]\n       \
-                     labeldesk --try-model <animetext|charspot|textmask|hayai|hayai-l|birefnet> <picture> [onnx|ncnn-gpu|ncnn-cpu]\n       \
+                     labeldesk --try-model <animetext|charspot|hayai|hayai-l|birefnet> <picture> [onnx|ncnn-gpu|ncnn-cpu]\n       \
                      labeldesk --check-text <line> [line…]   (the text check on the lines of one text)\n\n\
                      A project folder holds project.json and one annotations/<page>.json per picture (see FORMAT.md inside)."
                 );
@@ -208,7 +207,6 @@ fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32
     let id = match model {
         "animetext" => zoo::ZooId::AnimeText,
         "charspot" => zoo::ZooId::Charspot,
-        "textmask" => zoo::ZooId::KoharuTextMask,
         "hayai" => zoo::ZooId::HayaiSeg,
         "hayai-l" => zoo::ZooId::HayaiSegL,
         "birefnet" => zoo::ZooId::BiRefNet,
@@ -247,14 +245,6 @@ fn try_model(model: &str, image: &std::path::Path, backend: Option<&str>) -> i32
             let mut out = vec![format!("text: {}", c.iter().map(|c| c.text.as_str()).collect::<String>()), format!("{} line(s), vertical {v}", lines.len())];
             out.extend(c.iter().map(|c| format!("{} {:.3} {:?}", c.text, c.score, c.bbox)));
             Ok((m.model.runtime.clone(), out))
-        }
-        zoo::ZooId::KoharuTextMask => {
-            let mut m = zoo::KoharuTextMask::load(&o)?;
-            let mk = m.mask(&img)?;
-            let n = mk.pixels().filter(|p| p[0] > 0).count();
-            let out = image.with_extension("textmask.png");
-            let _ = mk.save(&out);
-            Ok((m.model.runtime.clone(), vec![format!("{n} text pixels; mask saved to {}", out.display())]))
         }
         zoo::ZooId::BiRefNet => {
             let mut m = zoo::BiRefNet::load(&o)?;

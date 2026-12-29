@@ -40,9 +40,17 @@ pub struct ReviewUi {
     pub tmode: TMode,
     pub active_border: bool,
     pub other_borders: bool,
+    /// O is held down: the other labels show until it is let go.
+    pub peek: bool,
+    pub(super) o_since: Option<f64>,
+    /// L was pressed: the character takes its line's reading (handled by its card).
+    pub(super) take_line: bool,
     pub overlay: bool,
     pub opacity: f32,
-    pub(super) framed: Option<(usize, usize, RView, [i32; 4])>,
+    pub(super) framed: Option<(usize, usize, RView, [i32; 4], u32)>,
+    /// The side last resized from the keyboard on this item (position, side, count): the view
+    /// zooms in on it.
+    pub(super) edge: Option<(usize, assist::Side, u32)>,
     pub focus_editor: bool,
     pub independent: String,
     pub all_fields: bool,
@@ -56,7 +64,8 @@ pub struct ReviewUi {
 pub enum Answer {
     Recog(Recognizability),
     Class(String),
-    Lang(String, String),
+    Lang(String),
+    Script(String),
     Writing(WritingMode, Direction),
     Mirrored(Option<bool>),
     Occlusion(Option<Option<OcclusionLevel>>),
@@ -74,7 +83,31 @@ pub enum Answer {
     Suggestion(Suggest),
 }
 
-fn script_of(lang: &str) -> &'static str {
+/// Scripts offered after the project languages' own (ISO 15924).
+pub const SCRIPTS: [&str; 9] = ["Jpan", "Hira", "Kana", "Hani", "Hang", "Hans", "Hant", "Latn", "Cyrl"];
+
+/// "Jpan (Japanese mixed)" for a script code.
+pub fn script_name(code: &str) -> String {
+    let n = match code {
+        "Jpan" => "Japanese, mixed",
+        "Hira" => "hiragana",
+        "Kana" => "katakana",
+        "Hani" => "kanji / hanzi",
+        "Hang" => "hangul",
+        "Kore" => "Korean, mixed",
+        "Hans" => "simplified Chinese",
+        "Hant" => "traditional Chinese",
+        "Latn" => "Latin",
+        "Cyrl" => "Cyrillic",
+        "Arab" => "Arabic",
+        "Hebr" => "Hebrew",
+        "Thai" => "Thai",
+        _ => "",
+    };
+    if n.is_empty() { code.to_string() } else { format!("{code} ({n})") }
+}
+
+pub fn script_of(lang: &str) -> &'static str {
     match lang {
         "ja" => "Jpan",
         "ko" => "Kore",
@@ -104,7 +137,20 @@ pub fn options(field: &str, a: &Annotation, page: &PageFile, cfg: &ProjectConfig
             ("Medium".into(), Answer::Confidence(Confidence::Medium)),
         ],
         "classes" => cfg.text_classes.iter().take(9).map(|c| (c.name.clone(), Answer::Class(c.id.clone()))).collect(),
-        "language" => cfg.languages.iter().take(9).map(|l| (l.clone(), Answer::Lang(l.clone(), script_of(l).into()))).collect(),
+        "language" => cfg.languages.iter().take(9).map(|l| (l.clone(), Answer::Lang(l.clone()))).collect(),
+        "script" => {
+            // the one the text shows first, then the usual ones
+            let mut v: Vec<String> = Vec::new();
+            if let Some(s) = assist::detect_script(a.text()).1 {
+                v.push(s.to_string());
+            }
+            for s in cfg.languages.iter().map(|l| script_of(l)).chain(SCRIPTS) {
+                if !v.iter().any(|x| x == s) {
+                    v.push(s.to_string());
+                }
+            }
+            v.into_iter().take(9).map(|s| (script_name(&s), Answer::Script(s))).collect()
+        }
         "direction" => vec![
             ("Vertical, columns ←".into(), Answer::Writing(WritingMode::VerticalRl, Direction::Ttb)),
             ("Horizontal →".into(), Answer::Writing(WritingMode::HorizontalTb, Direction::Ltr)),
@@ -187,9 +233,13 @@ impl App {
             tmode: TMode::Side,
             active_border: true,
             other_borders: false,
+            peek: false,
+            o_since: None,
+            take_line: false,
             overlay: false,
             opacity: 0.7,
             framed: None,
+            edge: None,
             focus_editor: false,
             independent: String::new(),
             all_fields: false,
@@ -357,14 +407,29 @@ impl App {
     /// inside it, and the selection with its line.
     pub fn review_focus(&self) -> Option<std::collections::HashSet<String>> {
         let r = self.review.as_ref()?;
-        if r.other_borders || r.setup {
+        if r.other_borders || r.peek || r.setup {
             return None;
         }
         let it = self.review_item()?;
         let page = self.cur()?;
+        // the reading order: a parent (or the page) and its children, nothing else
+        if it.pass == Pass::ReadingOrder {
+            let cfg = self.cfg();
+            let mut s: std::collections::HashSet<String> = assist::ordered_children(page, &cfg, it.annotation_id.as_deref()).iter().map(|a| a.id.clone()).collect();
+            s.extend(it.annotation_id.clone());
+            return Some(s);
+        }
         let mut s: std::collections::HashSet<String> = self.selection.iter().cloned().collect();
         let id = it.annotation_id?;
         s.extend(assist::descendants(page, &id));
+        if self.settings.workflow.focus_level {
+            // every label of the level under review, and the item's own characters
+            if let Some(level) = page.get(&id).map(|a| a.level) {
+                s.extend(page.annotations.iter().filter(|a| a.level == level).map(|a| a.id.clone()));
+            }
+            s.insert(id);
+            return Some(s);
+        }
         s.insert(id);
         for id in &self.selection {
             if let Some(p) = page.get(id).and_then(|a| a.parent.clone()) {
@@ -407,7 +472,7 @@ impl App {
         self.selection = it.annotation_id.clone().into_iter().collect();
         self.draft.clear();
         match it.pass.draw_level() {
-            Some(l) if it.pass != Pass::Regions => {
+            Some(l) if it.pass != Pass::Regions && it.annotation_id.is_none() => {
                 self.draw_level = l;
                 self.draw_class = None;
                 self.set_tool(Tool::Box);
@@ -416,7 +481,11 @@ impl App {
         }
         if it.pass == Pass::ReadingOrder {
             self.show_order = true;
+            // numbers for what has none, then clicking the children in order renumbers them
             self.prepare_order();
+            self.set_tool(Tool::Order);
+            self.order_parent = None;
+            self.order_next = 1;
         }
         if let Some(r) = &mut self.review {
             r.session.pos = p;
@@ -433,7 +502,9 @@ impl App {
             } else {
                 r.view
             };
-            r.other_borders = it.annotation_id.is_none() || it.pass == Pass::LineBoxes;
+            // page steps show the whole page, except the reading order's, which is about the
+            // page's top-level labels only
+            r.other_borders = (it.annotation_id.is_none() && it.pass != Pass::ReadingOrder) || (it.pass == Pass::LineBoxes && !self.settings.workflow.focus_level);
         }
         self.save_session();
     }
@@ -579,11 +650,13 @@ impl App {
                         a.confidence.geometry = Some(*c);
                         ok(a, "confidence");
                     }
-                    Answer::Lang(l, s) => {
-                        let t = a.transcription.get_or_insert_with(Default::default);
-                        t.language = Some(l.clone());
-                        t.script = Some(s.clone());
+                    Answer::Lang(l) => {
+                        a.transcription.get_or_insert_with(Default::default).language = Some(l.clone());
                         ok(a, "language");
+                    }
+                    Answer::Script(s) => {
+                        a.transcription.get_or_insert_with(Default::default).script = Some(s.clone());
+                        ok(a, "script");
                     }
                     Answer::Writing(wm, d) => {
                         let t = a.transcription.get_or_insert_with(Default::default);
@@ -720,9 +793,29 @@ impl App {
                 self.mark_inspected(true, false);
                 self.review_next(true);
             }
-            Pass::Reread | Pass::Regions | Pass::Containers | Pass::Panels => self.review_next(true),
+            Pass::MissingChars => self.review_next(true),
+            Pass::CharText => {
+                // an empty character takes its line's reading before it is confirmed
+                let (Some(id), Some(page)) = (it.annotation_id.clone(), self.cur().cloned()) else { return };
+                let fill = page.get(&id).filter(|c| c.text().trim().is_empty()).and_then(|c| assist::char_text_from_line(&page, c));
+                if let Some(t) = fill {
+                    let id2 = id.clone();
+                    self.op(move |p, _, _, _| {
+                        if let Some(c) = p.get_mut(&id2) {
+                            c.transcription.get_or_insert_with(Default::default).text = t;
+                        }
+                    });
+                }
+                self.answer("transcription", Answer::TranscriptionConfirm);
+                self.review_next(true);
+            }
+            Pass::Regions | Pass::Containers | Pass::Panels | Pass::CharShapes if it.annotation_id.is_some() => {
+                self.answer("geometry", Answer::GeometryConfirm);
+                self.review_next(true);
+            }
+            Pass::Reread | Pass::Regions | Pass::Containers | Pass::Panels | Pass::CharShapes => self.review_next(true),
             Pass::ReadingOrder => {
-                self.accept_page_order();
+                self.accept_order_of(it.annotation_id.clone());
                 self.review_next(true);
             }
             Pass::Masks => {
@@ -739,13 +832,18 @@ impl App {
         self.op(|p, cfg, _, _| crate::assist::apply_order(p, cfg, dir));
     }
 
-    fn accept_page_order(&mut self) {
-        self.op(|page, cfg, user, now| {
-            for a in page.annotations.iter_mut() {
-                if a.reading_order.is_some() && a.level != Level::Char && !assist::is_unordered(a, cfg) {
+    /// The order inside `parent` (`None`: the page's top level) is right.
+    pub(super) fn accept_order_of(&mut self, parent: Option<String>) {
+        self.op(move |page, cfg, user, now| {
+            let ids: Vec<String> = assist::ordered_children(page, cfg, parent.as_deref()).iter().filter(|a| a.reading_order.is_some()).map(|a| a.id.clone()).collect();
+            for id in ids {
+                if let Some(a) = page.get_mut(&id) {
                     a.reading.get_or_insert_with(Default::default).source = Some(OrderSource::Manual);
                     assist::set_check(a, "reading_order", CheckState::Confirmed, user, now, "reviewed in the reading order pass", false);
                 }
+            }
+            if let Some(p) = parent.as_deref().and_then(|p| page.get_mut(p)) {
+                assist::set_check(p, "children_order", CheckState::Confirmed, user, now, "reviewed in the reading order pass", false);
             }
         });
     }
@@ -758,9 +856,39 @@ impl App {
         self.flash(format!("Reading {n} line(s) again in the background; new readings are added as alternatives"), ctx);
     }
 
-    /// Keyboard resizing: Shift+arrow grows that side, Ctrl+arrow shrinks it, Alt+arrow moves.
+    /// Turn the selected shapes by `deg` degrees (one undo step).
+    pub fn rotate_selection(&mut self, deg: f64) {
+        let ids = self.selection.clone();
+        if ids.is_empty() {
+            return;
+        }
+        self.commit();
+        if let Some(p) = self.cur_mut() {
+            for id in &ids {
+                if let Some(a) = p.get_mut(id) {
+                    a.geometry = assist::rotate_shape(&a.geometry, deg);
+                }
+            }
+        }
+        self.refit_live(&ids);
+        self.commit();
+    }
+
+    /// Keyboard resizing: Shift+arrow grows that side, Ctrl+arrow shrinks it, Alt+arrow moves;
+    /// comma and period rotate (Shift: a tenth of a degree).
     pub fn nudge_keys(&mut self, ctx: &egui::Context) -> bool {
         let Some(id) = self.selection.first().cloned() else { return false };
+        for (k, d) in [(Key::Comma, -1.0), (Key::Period, 1.0)] {
+            // with Shift first: the plain key would also match Shift
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k)) {
+                self.rotate_selection(d / 10.0);
+                return true;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k)) {
+                self.rotate_selection(d);
+                return true;
+            }
+        }
         let arrows = [(Key::ArrowLeft, Side::Left), (Key::ArrowRight, Side::Right), (Key::ArrowUp, Side::Top), (Key::ArrowDown, Side::Bottom)];
         let step = (1.0 / self.view.zoom as f64).clamp(1.0, 4.0).round();
         let mut hit = None;
@@ -772,6 +900,13 @@ impl App {
             }
         }
         let Some((side, d, whole)) = hit else { return false };
+        // reviewing: the view moves in on the side being adjusted
+        if !whole {
+            if let Some(r) = self.review.as_mut() {
+                let n = r.edge.map(|e| e.2 + 1).unwrap_or(1);
+                r.edge = Some((r.session.pos, side, n));
+            }
+        }
         let Some(g) = self.ann(&id).map(|a| a.geometry.clone()) else { return false };
         let ng = assist::nudge_shape(&g, side, d, whole);
         if let Some(a) = self.cur_mut().and_then(|p| p.get_mut(&id)) {
@@ -895,6 +1030,9 @@ impl App {
         if pressed("review_edit") {
             r.focus_editor = true;
         }
+        if pressed("review_take_line") {
+            r.take_line = true;
+        }
         if pressed("review_overlay") {
             r.overlay = !r.overlay;
             if r.overlay && r.tmode == TMode::ImageOnly {
@@ -904,8 +1042,25 @@ impl App {
         if !drawing && pressed("review_borders") {
             r.active_border = !r.active_border;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::O)) {
-            r.other_borders = !r.other_borders;
+        // O: a tap shows or hides the other labels, holding it shows them until it is let go
+        if ctx.memory(|m| m.focused().is_none()) {
+            let (down, released, t, mods) = ctx.input(|i| (i.key_down(Key::O), i.key_released(Key::O), i.time, i.modifiers));
+            if down && mods.is_none() && r.o_since.is_none() {
+                r.o_since = Some(t);
+            }
+            let held = r.o_since.map(|s| t - s).unwrap_or(0.0);
+            r.peek = down && held > 0.25;
+            if down {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+            if released {
+                if r.o_since.is_some() && held <= 0.25 {
+                    r.other_borders = !r.other_borders;
+                }
+                r.o_since = None;
+                r.peek = false;
+            }
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::O));
         }
         if pressed("review_view") {
             r.view = if r.view == RView::Focused { RView::Context } else { RView::Focused };
@@ -957,18 +1112,42 @@ impl App {
     /// Frame the current item in the canvas for the chosen view.
     pub fn review_frame(&mut self, rect: Rect, iw: f64, ih: f64) {
         let Some(r) = &self.review else { return };
-        let key = (r.session.page, r.session.pos, r.view, [rect.min.x as i32, rect.min.y as i32, rect.width() as i32, rect.height() as i32]);
+        let edge = r.edge.filter(|e| e.0 == r.session.pos && r.view == RView::Focused);
+        let key = (r.session.page, r.session.pos, r.view, [rect.min.x as i32, rect.min.y as i32, rect.width() as i32, rect.height() as i32], edge.map(|e| e.2).unwrap_or(0));
         if r.framed == Some(key) {
             return;
         }
-        let margin = self.cfg().quick.zoom_margin as f64;
+        let fill = self.cfg().quick.zoom_fill.clamp(0.1, 1.0) as f64;
         let target_ann = self.review_item().and_then(|i| i.annotation_id).and_then(|id| self.ann(&id).cloned());
         let target = match (r.view, target_ann.as_ref()) {
             (RView::Page, _) | (_, None) => ([0.0, 0.0], [iw, ih]),
             (RView::Focused, Some(a)) => {
+                // the box fills `fill` of the view (whichever way it is tighter)
                 let (lo, hi) = a.geometry.bounds();
-                let m = ((hi[0] - lo[0]).max(hi[1] - lo[1]) * margin).max(16.0);
-                ([lo[0] - m, lo[1] - m], [hi[0] + m, hi[1] + m])
+                let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+                let (vw, vh) = ((rect.width() as f64 - 30.0).max(1.0), (rect.height() as f64 - 70.0).max(1.0));
+                let z = (fill * vw / w.max(1.0)).min(fill * vh / h.max(1.0));
+                let (mut ew, mut eh) = (vw / z, vh / z);
+                let mut c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+                // a side just resized from the keyboard: twice as close, centred on that side
+                if let Some((_, side, _)) = edge {
+                    ew /= 2.0;
+                    eh /= 2.0;
+                    // the middle of the side itself (of the shape's own frame when it is turned or
+                    // slanted), not of the upright box around it
+                    let mid = |p: P, q: P| [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+                    c = match (a.geometry.corners(), side) {
+                        (Some(q), assist::Side::Left) => mid(q[0], q[3]),
+                        (Some(q), assist::Side::Right) => mid(q[1], q[2]),
+                        (Some(q), assist::Side::Top) => mid(q[0], q[1]),
+                        (Some(q), assist::Side::Bottom) => mid(q[3], q[2]),
+                        (None, assist::Side::Left) => [lo[0], c[1]],
+                        (None, assist::Side::Right) => [hi[0], c[1]],
+                        (None, assist::Side::Top) => [c[0], lo[1]],
+                        (None, assist::Side::Bottom) => [c[0], hi[1]],
+                    };
+                }
+                ([c[0] - ew / 2.0, c[1] - eh / 2.0], [c[0] + ew / 2.0, c[1] + eh / 2.0])
             }
             (RView::Context, Some(a)) => {
                 // the surrounding panel when there is one, else three times the annotation

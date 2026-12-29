@@ -171,7 +171,7 @@ fn editing_approved_text_by_moving_it_needs_rereview() {
 #[test]
 fn flatten_tab_preview_follows_corner_drags() {
     let mut h = H::new("flat");
-    let sign = h.page().annotations.iter().find(|a| a.level == Level::Container && a.classes.contains("signage")).unwrap().clone();
+    let sign = h.page().annotations.iter().find(|a| a.level == Level::Container && a.classes.contains("diegetic")).unwrap().clone();
     h.app.selection = vec![sign.id.clone()];
     h.app.tab = Tab::Flatten;
     h.frame(vec![]);
@@ -256,7 +256,7 @@ fn enter_points_at_missing_fields_then_approves_and_advances() {
     h.key(Key::Num1, Modifiers::NONE); // Readable
     assert_eq!(h.page().get(&id).unwrap().recognizability, Some(Recognizability::Readable));
     h.key(Key::Y, Modifiers::NONE); // use the suggested text type (dialogue, from the balloon)
-    assert!(h.page().get(&id).unwrap().classes.contains("dialogue"));
+    assert!(h.page().get(&id).unwrap().classes.contains("story"));
     h.key(Key::Enter, Modifiers::NONE);
     let a = h.app.store.as_ref().unwrap().pages.iter().find_map(|p| p.get(&id)).unwrap().clone();
     assert_eq!(a.review.state, ReviewState::HumanReviewed, "{:?}", h.app.message);
@@ -381,7 +381,7 @@ fn rectangular_quads_become_boxes_and_skewed_ones_do_not() {
     assert!(crate::assist::quad_to_box(&Geometry::Quad { points: skew }).is_none());
     // the sign's perspective quadrilateral stays a quadrilateral
     let mut h = H::new("q2b");
-    let sign = h.page().annotations.iter().find(|a| a.level == Level::Container && a.classes.contains("signage")).unwrap().clone();
+    let sign = h.page().annotations.iter().find(|a| a.level == Level::Container && a.classes.contains("diegetic")).unwrap().clone();
     assert!(crate::assist::quad_to_box(&sign.geometry).is_none());
     // a rectangle drawn with the quad tool converts from the menu action
     h.app.go_to(3);
@@ -772,12 +772,19 @@ fn alt_resizing_a_character_shares_the_rest_and_pins_it() {
 }
 
 #[test]
-fn publishing_text_has_its_own_classes() {
+fn text_types_are_few_and_broad_with_tags_for_precision() {
     let cfg = ProjectConfig::default();
-    for c in ["title", "credits", "page_number"] {
-        assert!(cfg.class(c).is_some(), "{c}");
-    }
-    assert_eq!(cfg.text_classes.last().unwrap().id, "other");
+    let ids: Vec<&str> = cfg.text_classes.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, vec!["story", "diegetic", "sfx", "paratext", "other"]);
+    let tags = |c: &str| CLASS_TAGS.iter().find(|t| t.0 == c).map(|t| t.1.to_vec()).unwrap_or_default();
+    assert!(tags("paratext").contains(&"page_number") && tags("diegetic").contains(&"sign") && tags("story").contains(&"dialogue"));
+    assert!(!class_hint("diegetic").is_empty() && attribute_hint("monospace").contains("equal"));
+    // in-world text, sound effects and publishing text are read outside the order
+    assert_eq!(cfg.reading.unordered_classes, vec!["diegetic", "sfx", "paratext"]);
+    // the sample keeps the old fine types as tags
+    let h = H::new("types");
+    assert!(h.page().annotations.iter().any(|a| a.classes.contains("story") && a.tags.contains("dialogue")));
+    assert!(h.page().annotations.iter().any(|a| a.classes.contains("diegetic") && a.tags.contains("sign")));
 }
 
 #[test]
@@ -1225,7 +1232,7 @@ fn pre_annotation_runs_the_local_models_in_order() {
         assert!(page.annotations.iter().any(|a| a.level == Level::Line && crate::assist::same_reading(a.text(), t)), "line {t} from its region");
     }
     let read = page.inference_runs.iter().find(|r| r.predictions.iter().any(|p| p.level == Some(Level::Char))).expect("charspot's run");
-    assert_eq!(read.model.repo, "muscgab/manga-ocr-charspot-base");
+    assert_eq!(read.model.repo, "muscgab/manga-ocr-charspot-v2-base");
     assert!(read.config.contains_key("fitted_to_ink"), "its boxes were fitted to the ink");
     assert!(crate::assist::sureness(&page, line).weakest.is_some(), "how sure the model was of each character is known");
     // nothing is accepted for the person
@@ -1517,4 +1524,319 @@ fn a_page_whose_labels_were_all_deleted_is_to_do_again() {
     h.app.pre_annotate_todo(&ctx);
     let msg = h.app.message.as_ref().map(|m| m.0.clone()).unwrap_or_default();
     assert!(!msg.contains("has labels already"), "{msg}");
+}
+
+#[test]
+fn review_shows_the_level_in_focus_fills_the_view_and_zooms_on_a_resized_side() {
+    let mut h = H::new("review-focus");
+    let id = review_pass(&mut h, "いらっしゃいませ", Pass::LineBoxes);
+    // only lines (and this line's characters) are drawn
+    let focus = h.app.review_focus().expect("a focus set");
+    let page = h.page().clone();
+    assert!(focus.contains(&id));
+    assert!(page.annotations.iter().filter(|a| a.level == Level::Line).all(|a| focus.contains(&a.id)), "every line shows");
+    assert!(page.annotations.iter().filter(|a| matches!(a.level, Level::Panel | Level::Container | Level::Region)).all(|a| !focus.contains(&a.id)), "no panel, balloon or region");
+    // a tap on O shows the others, another hides them again
+    h.key(Key::O, Modifiers::NONE);
+    assert!(h.app.review_focus().is_none(), "O shows every label");
+    h.key(Key::O, Modifiers::NONE);
+    assert!(h.app.review_focus().is_some());
+    // the box fills about 70% of the view
+    let canvas = h.app.canvas_rect;
+    let r = screen_rect(&h, &id);
+    let share = (r.width() / (canvas.width() - 30.0)).max(r.height() / (canvas.height() - 70.0));
+    assert!((share - 0.7).abs() < 0.05, "fills {share:.2} of the view");
+    // resizing a side from the keyboard zooms in on that side
+    let z = h.app.view.zoom;
+    h.app.selection = vec![id.clone()];
+    h.key(Key::ArrowRight, Modifiers::SHIFT);
+    h.frame(vec![]);
+    assert!(h.app.view.zoom > z * 1.8, "closer: {} vs {z}", h.app.view.zoom);
+    let r = screen_rect(&h, &id);
+    assert!((r.right() - canvas.center().x).abs() < 20.0, "the right side is in the middle: {} vs {}", r.right(), canvas.center().x);
+}
+
+#[test]
+fn language_and_script_are_answered_separately() {
+    let (cfg, page) = { let h = H::new("lang"); (h.app.cfg(), h.page().clone()) };
+    let mut a = page.annotations.iter().find(|a| a.text() == "いらっしゃいませ").unwrap().clone();
+    let t = a.transcription.as_mut().unwrap();
+    t.language = Some("ja".into());
+    t.script = None;
+    a.checks.clear();
+    let n = crate::assist::needs(&a, &page, &cfg);
+    assert!(!n.iter().any(|x| x.field == "language" && x.kind == crate::assist::NeedKind::Missing), "the language is known");
+    let s = n.iter().find(|x| x.field == "script").expect("the script is asked for on its own");
+    assert!(matches!(&s.suggestion, Some((crate::assist::Suggest::Script(sc), _)) if sc == "Jpan"), "detected from the text: {:?}", s.suggestion);
+    assert!(QUICK_FIELDS.iter().any(|f| f.0 == "script") && cfg.quick.required_fields.iter().any(|f| f == "script"));
+}
+
+#[test]
+fn the_order_review_focuses_on_a_parent_and_its_children() {
+    let mut h = H::new("order-focus");
+    h.key(Key::F6, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    let items = h.app.review.as_ref().unwrap().session.items.clone();
+    let pos = items.iter().position(|i| i.pass == Pass::ReadingOrder && i.annotation_id.is_some()).expect("a parent to order");
+    h.app.review_goto(pos);
+    h.frame(vec![]);
+    let parent = items[pos].annotation_id.clone().unwrap();
+    let focus = h.app.review_focus().unwrap();
+    let page = h.page().clone();
+    let kids: std::collections::HashSet<String> = crate::assist::ordered_children(&page, &h.app.cfg(), Some(&parent)).iter().map(|a| a.id.clone()).collect();
+    assert!(focus.contains(&parent) && kids.iter().all(|k| focus.contains(k)));
+    assert_eq!(focus.len(), kids.len() + 1, "nothing else");
+    // Enter accepts this parent's order only
+    h.key(Key::Enter, Modifiers::NONE);
+    let page = h.page().clone();
+    assert_eq!(page.get(&parent).unwrap().checks["children_order"].state, CheckState::Confirmed);
+    assert!(kids.iter().all(|k| page.get(k).unwrap().checks.get("reading_order").is_some_and(|c| c.state == CheckState::Confirmed)));
+}
+
+#[test]
+fn reading_a_line_again_redoes_its_characters_and_refreshes_its_own_reading() {
+    let mut h = H::new("reread");
+    let id = line_id(&h, "いらっしゃいませ");
+    let cfg = h.app.cfg();
+    let (lo, hi) = h.page().get(&id).unwrap().geometry.bounds();
+    // the line as charspot left it: its reading and character boxes, untouched
+    let model = crate::ocr::ModelRef { adapter: "zoo".into(), name: "manga-ocr-charspot-base".into(), provider: "test".into(), repo: "muscgab/manga-ocr-charspot-base".into(), version: "1".into(), revision: "x".into(), artifacts: Vec::new(), runtime: "test".into() };
+    let id2 = id.clone();
+    let (pid, m2) = (h.page().page_id.clone(), model.clone());
+    h.app.op(move |p, _, _, _| {
+        p.annotations.retain(|c| c.parent.as_deref() != Some(id2.as_str()));
+        let a = p.get_mut(&id2).unwrap();
+        a.transcription.as_mut().unwrap().text = "いらっしやいませ".into();
+        a.provenance.origin = Origin::Ai;
+        a.provenance.ai = Some(AiOrigin { run_id: "r0".into(), prediction: 0, model: m2.name.clone(), model_version: "1".into(), model_revision: "x".into(), detection_score: None, recognition_score: Some(0.8) });
+        a.provenance.fields.insert("transcription".into(), FieldState::Proposed);
+        a.review.state = ReviewState::AiProposed;
+        let mut c = Annotation::new("old-char".into(), Level::Char, &pid, Geometry::Box { x: lo[0], y: lo[1], w: hi[0] - lo[0], h: 20.0, rotation_deg: 0.0 }, "ai", "now");
+        c.parent = Some(id2.clone());
+        c.provenance.origin = Origin::Ai;
+        c.provenance.fields.insert("geometry".into(), FieldState::Proposed);
+        c.review.state = ReviewState::AiProposed;
+        p.annotations.push(c);
+    });
+    // the same model reads it again (after a box fix): eight characters
+    let step = (hi[1] - lo[1]) / 8.0;
+    let predictions = "いらっしゃいませ".chars().enumerate().map(|(i, ch)| Prediction { index: i, quad: crate::ai::box_quad(&[lo[0], lo[1] + step * i as f64, hi[0], lo[1] + step * (i + 1) as f64]), text: ch.to_string(), detection_score: Some(0.95), level: Some(Level::Char), parent_id: Some(id.clone()), ..Default::default() }).collect();
+    let run = InferenceRun { id: "r1".into(), at: "now".into(), by: "you".into(), model, config: Default::default(), scope: RunScope::Annotation { annotation_id: id.clone(), transform: "rectified".into(), quad: crate::ai::box_quad(&[lo[0], lo[1], hi[0], hi[1]]), target_size: [10, 80] }, image_sha256: "x".into(), predictions };
+    h.app.op(move |p, _, _, _| {
+        ai::apply_run(p, run, &cfg);
+    });
+    let page = h.page().clone();
+    assert_eq!(page.get(&id).unwrap().text(), "いらっしゃいませ", "its own earlier reading is replaced");
+    assert!(page.get(&id).unwrap().transcription.as_ref().unwrap().alternatives.iter().any(|a| a.text == "いらっしやいませ"), "and kept as an alternative");
+    assert!(page.get("old-char").is_none(), "the old character box made way");
+    assert_eq!(crate::assist::chars_of(&page, &id).len(), 8, "the new ones are there");
+}
+
+#[test]
+fn paint_first_then_make_a_box_from_it() {
+    let mut h = H::new("paint-first");
+    h.app.selection.clear();
+    h.app.set_tool(Tool::Mask);
+    h.app.loose.on = true;
+    h.frame(vec![]);
+    assert!(h.app.loose_active());
+    let (w, hh) = (h.page().image.width, h.page().image.height);
+    let mut buf = crate::masks::Buffer { origin: [0, 0], img: image::GrayImage::new(w, hh) };
+    buf.stroke([400.0, 600.0], [400.0, 700.0], 4.0, false);
+    h.app.loose.buf = Some(buf);
+    let before = h.page().annotations.len();
+    h.app.draw_level = Level::Line;
+    let ctx = h.ctx.clone();
+    h.app.box_from_loose(&ctx);
+    assert_eq!(h.page().annotations.len(), before + 1);
+    let a = h.page().get(&h.app.selection[0]).unwrap().clone();
+    assert_eq!(a.level, Level::Line);
+    let (lo, hi) = a.geometry.bounds();
+    assert!(lo[0] >= 394.0 && hi[0] <= 406.0 && lo[1] >= 594.0 && hi[1] <= 706.0, "fitted to the painting: {lo:?} {hi:?}");
+    assert!(a.masks.iter().any(|m| m.role == "ink"), "with the painting as its mask");
+    assert!(h.app.loose.buf.is_none());
+}
+
+#[test]
+fn the_panel_tool_cuts_out_neighbours_and_clicked_boxes() {
+    let mut h = H::new("panel-cut");
+    let panels: Vec<Annotation> = h.page().annotations.iter().filter(|a| a.level == Level::Panel).cloned().collect();
+    assert!(!panels.is_empty());
+    h.app.selection.clear();
+    let ctx = h.ctx.clone();
+    // an area reaching into the first panel: the panel's part is taken out
+    let (plo, phi) = panels[0].geometry.bounds();
+    let (lo, hi) = ([plo[0] + 50.0, phi[1] - 60.0], [phi[0] - 50.0, phi[1] + 30.0]);
+    h.app.panel_from_area(lo, hi, &ctx);
+    let id = h.app.selection[0].clone();
+    let new = h.page().get(&id).unwrap().clone();
+    assert_eq!(new.level, Level::Panel);
+    let (nlo, nhi) = new.geometry.bounds();
+    assert!(nlo[1] >= phi[1] - 2.0 && nhi[1] <= hi[1] + 1.0, "only what lies below the panel: {nlo:?} {nhi:?} (panel ends at {})", phi[1]);
+    // the selected panel loses a box clicked with the tool
+    h.app.op(|p, _, _, _| p.annotations.retain(|a| a.level != Level::Panel));
+    h.app.panel_from_area([100.0, 100.0], [500.0, 500.0], &ctx);
+    let pid = h.app.selection[0].clone();
+    let before = h.page().get(&pid).unwrap().geometry.area();
+    let id2 = h.app.new_annotation(Geometry::Box { x: 400.0, y: 400.0, w: 200.0, h: 200.0, rotation_deg: 0.0 }).unwrap();
+    h.app.selection = vec![pid.clone()];
+    h.app.cut_from_panel(&pid, &id2, &ctx);
+    let after = h.page().get(&pid).unwrap().geometry.area();
+    assert!(after < before - 5000.0, "{after} vs {before}");
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert!((h.page().get(&pid).unwrap().geometry.area() - before).abs() < 1.0, "Ctrl+Z puts it back");
+}
+
+#[test]
+fn review_can_convert_and_rotate_a_line_box() {
+    let mut h = H::new("review-rotate");
+    let id = review_pass(&mut h, "いらっしゃいませ", Pass::LineBoxes);
+    h.app.selection = vec![id.clone()];
+    let rot = |h: &H| match h.page().get(&id).unwrap().geometry { Geometry::Box { rotation_deg, .. } => rotation_deg, _ => f64::NAN };
+    let r0 = rot(&h);
+    h.key(Key::Period, Modifiers::NONE);
+    assert!((rot(&h) - r0 - 1.0).abs() < 1e-6, "period turns one degree");
+    h.key(Key::Comma, Modifiers::SHIFT);
+    assert!((rot(&h) - r0 - 0.9).abs() < 1e-6, "Shift+comma turns back a tenth");
+    let ctx = h.ctx.clone();
+    h.app.convert_selection(&ctx, "quad");
+    assert!(matches!(h.page().get(&id).unwrap().geometry, Geometry::Quad { .. }));
+}
+
+#[test]
+fn the_order_review_starts_with_the_top_level_only() {
+    let mut h = H::new("order-top");
+    h.key(Key::F6, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    let items = h.app.review.as_ref().unwrap().session.items.clone();
+    let pos = items.iter().position(|i| i.pass == Pass::ReadingOrder && i.annotation_id.is_none()).expect("the page step");
+    h.app.review_goto(pos);
+    h.frame(vec![]);
+    let focus = h.app.review_focus().expect("not everything");
+    let page = h.page().clone();
+    assert!(focus.iter().all(|id| page.get(id).is_some_and(|a| a.parent.is_none())), "only top-level labels");
+}
+
+#[test]
+fn split_follows_the_writing_direction() {
+    let mut h = H::new("split-dir");
+    let id = h.app.new_annotation(Geometry::Box { x: 100.0, y: 100.0, w: 300.0, h: 80.0, rotation_deg: 0.0 }).unwrap();
+    h.app.op(|p, _, _, _| {
+        if let Some(a) = p.get_mut(&id) {
+            let t = a.transcription.get_or_insert_with(Default::default);
+            t.text = "ONE\nTWO".into();
+            t.writing_mode = WritingMode::HorizontalTb;
+            t.direction = Direction::Ltr;
+        }
+    });
+    h.app.selection = vec![id.clone()];
+    let ctx = h.ctx.clone();
+    h.app.split_selection(&ctx);
+    let a = h.page().get(&h.app.selection[0]).unwrap().clone();
+    let b = h.page().get(&h.app.selection[1]).unwrap().clone();
+    let ((alo, ahi), (blo, _)) = (a.geometry.bounds(), b.geometry.bounds());
+    assert!((ahi[0] - alo[0] - 300.0).abs() < 1.0 && (ahi[1] - alo[1] - 40.0).abs() < 1.0, "a row, full width: {alo:?} {ahi:?}");
+    assert!(blo[1] > alo[1] + 30.0, "the second row below");
+    assert_eq!((a.text(), b.text()), ("ONE", "TWO"));
+}
+
+#[test]
+fn order_steps_follow_each_level_and_take_clicks_in_order() {
+    let mut h = H::new("order-click");
+    h.key(Key::F6, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    let items = h.app.review.as_ref().unwrap().session.items.clone();
+    // the first order step comes right after a level's boxes, not at the very end
+    let first = items.iter().position(|i| i.pass == Pass::ReadingOrder).unwrap();
+    assert!(items[first + 1..].iter().any(|i| i.pass != Pass::ReadingOrder && i.pass != Pass::Masks), "more passes follow the first order step");
+    let pos = items.iter().position(|i| i.pass == Pass::ReadingOrder && i.annotation_id.is_some()).unwrap();
+    h.app.review_goto(pos);
+    h.frame(vec![]);
+    assert_eq!(h.app.tool, Tool::Order, "the order steps take clicks in reading order");
+    let parent = items[pos].annotation_id.clone().unwrap();
+    let kids: Vec<String> = crate::assist::ordered_children(h.page(), &h.app.cfg(), Some(&parent)).iter().map(|a| a.id.clone()).collect();
+    // click them last to first: the order follows the clicks
+    for k in kids.iter().rev() {
+        let (lo, hi) = h.page().get(k).unwrap().geometry.bounds();
+        h.click([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]);
+    }
+    let page = h.page().clone();
+    for (n, k) in kids.iter().rev().enumerate() {
+        assert_eq!(page.get(k).unwrap().reading_order, Some(n as u32 + 1), "clicked {}th", n + 1);
+    }
+}
+
+#[test]
+fn e_edits_a_character_in_the_character_transcription_review() {
+    let mut h = H::new("char-e");
+    h.app.settings.workflow.passes.push(Pass::CharText);
+    h.key(Key::F6, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    let items = h.app.review.as_ref().unwrap().session.items.clone();
+    let pos = items.iter().position(|i| i.pass == Pass::CharText).expect("a character step");
+    h.app.review_goto(pos);
+    h.frame(vec![]);
+    h.key(Key::E, Modifiers::NONE);
+    h.frame(vec![]);
+    let id = items[pos].annotation_id.clone().unwrap();
+    let focused = h.ctx.memory(|m| m.focused());
+    assert!(focused.is_some(), "E puts the cursor in the character's text");
+    h.frame(vec![Event::Text("X".into())]);
+    h.frame(vec![]);
+    assert!(h.page().get(&id).unwrap().text().contains('X'), "typing goes into the character");
+}
+
+#[test]
+fn l_takes_the_lines_reading_for_a_character() {
+    let mut h = H::new("char-l");
+    h.app.settings.workflow.passes.push(Pass::CharText);
+    h.key(Key::F6, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    let items = h.app.review.as_ref().unwrap().session.items.clone();
+    let pos = items.iter().position(|i| i.pass == Pass::CharText).unwrap();
+    let id = items[pos].annotation_id.clone().unwrap();
+    let want = crate::assist::char_text_from_line(h.page(), h.page().get(&id).unwrap()).unwrap();
+    let id2 = id.clone();
+    h.app.op(move |p, _, _, _| p.get_mut(&id2).unwrap().transcription.as_mut().unwrap().text = "X".into());
+    h.app.review_goto(pos);
+    h.frame(vec![]);
+    h.key(Key::L, Modifiers::NONE);
+    h.frame(vec![]);
+    assert_eq!(h.page().get(&id).unwrap().text(), want);
+}
+
+#[test]
+fn review_asks_only_what_the_project_chose_per_level() {
+    let mut h = H::new("fields");
+    let cfg0 = h.app.cfg();
+    let id = line_id(&h, "いらっしゃいませ");
+    let ask = |cfg: &ProjectConfig, page: &PageFile, f: &str| crate::assist::applicable(f, page.get(&id).unwrap(), page, cfg);
+    assert!(ask(&cfg0, h.page(), "language") && ask(&cfg0, h.page(), "script"));
+    // the script but not the language
+    let mut cfg = cfg0.clone();
+    cfg.quick.field_levels.insert("language".into(), Default::default());
+    assert!(!ask(&cfg, h.page(), "language") && ask(&cfg, h.page(), "script"));
+    // confidence for every character too
+    cfg.quick.field_levels.insert("confidence".into(), [Level::Line, Level::Char].into_iter().collect());
+    let steps = crate::assist::page_steps(h.page(), &cfg, &[Pass::Confidence], None, false, false);
+    let chars = h.page().annotations.iter().filter(|a| a.level == Level::Char).count();
+    let lines = h.page().annotations.iter().filter(|a| a.level == Level::Line).count();
+    assert_eq!(steps.len(), chars + lines);
+    // the setting is the project's
+    h.app.store.as_mut().unwrap().manifest.config.quick = cfg.quick.clone();
+    assert!(!ask(&h.app.cfg(), h.page(), "language"));
+}
+
+#[test]
+fn nothing_to_order_means_no_order_step_and_labels_with_nothing_open_approve_together() {
+    let mut h = H::new("no-order");
+    // everything at the top level is read outside the order
+    h.app.op(|p, _, _, _| {
+        for a in p.annotations.iter_mut().filter(|a| a.parent.is_none()) {
+            a.classes = ["paratext".to_string()].into_iter().collect();
+        }
+    });
+    let cfg = h.app.cfg();
+    let steps = crate::assist::page_steps(h.page(), &cfg, &[Pass::ReadingOrder], None, false, false);
+    assert!(steps.iter().all(|i| i.annotation_id.is_some()), "no step for the page's top level: {steps:?}");
 }

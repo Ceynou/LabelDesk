@@ -83,15 +83,22 @@ app may *suggest* an order, which a person must confirm). By default the suggest
 the last review pass of a page, once every box exists (`config.reading.auto_suggest = false`).
 
 Some text is read outside the sequence and has no `reading_order`: furigana (always), and the
-types listed in `config.reading.unordered_classes` (by default `background`, `sfx`,
-`page_number`).
+types listed in `config.reading.unordered_classes` (by default `diegetic`, `sfx`,
+`paratext`).
 
 ## Text types and attributes
 
-`classes` holds the text type (one is usual). Default types: `dialogue`, `thought`, `narration`,
-`signage`, `secondary` (*Secondary text*: meant to be read but outside the story text, such as
-screens, notes or labels in the art), `background` (*Background text*: part of the drawing, may
-be read), `sfx`, `title`, `credits`, `page_number`, `other`. Projects add, rename or remove types.
+`classes` holds the text type (one is usual). Default types: `story` (*Story text*: dialogue,
+thoughts, narration, asides), `diegetic` (*in-world text* the characters could see: signs,
+screens, labels, book covers, posters, packaging, writing in the background), `sfx`, `paratext`
+(*Titles & publishing*: titles and logos, credits, publishing details, page numbers), `other`.
+Finer distinctions are `tags` (offered: `dialogue`, `thought`, `narration`, `aside`; `sign`,
+`screen`, `label`, `book`, `poster`, `packaging`, `background`; `title`, `credits`,
+`page_number`). Projects from before (types `dialogue`, `thought`, `narration`, `secondary`,
+`signage`, `background`, `title`, `credits`, `page_number`) are updated from Project settings:
+each label gets the broad type and keeps its old type as a tag. Projects add, rename or remove
+types. Language (`transcription.language`) and script (`transcription.script`, ISO 15924) are
+separate answers.
 
 `attributes` are optional properties, any number per label, configured per project
 (`config.attributes`). Defaults: `handwritten`, `furigana`, `monospace` (every character takes
@@ -169,6 +176,10 @@ pixels), `occlusion` (what covers the text) and `text_region`; `area` (the whole
 balloon or panel) may appear in older projects and is no longer made. Masks from a model carry `provenance.fields.masks` = `proposed`, and the run that
 made them lists `config.masks_made`. `checks.masks` records that a person checked them
 (`confirmed`) or that none is needed (`not_applicable`).
+Relations of kind `continues` link lines that make one text without a region around them
+(each points to the next, in reading order). Checks whose `source` starts with `inherited from
+its` took the value from a parent (text type; language, script and writing direction once
+confirmed on the parent); a person's own setting stops it.
 `provenance.fields` tracks each field group (`geometry`, `transcription`, `reading_order`,
 `metadata`): `proposed`, `accepted`, `corrected`, `manual`, `verified`,
 `changed_after_verification`.

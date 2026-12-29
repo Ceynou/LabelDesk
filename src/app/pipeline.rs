@@ -389,8 +389,10 @@ impl App {
         lines.sort_by_cached_key(|a| crate::assist::reading_key(page, a));
         let mut groups: Vec<(String, Vec<&Annotation>)> = Vec::new();
         for a in lines {
-            // the text a line belongs to: its region or balloon, else itself
-            let key = a.parent.as_deref().filter(|p| page.get(p).is_some_and(|x| matches!(x.level, Level::Region | Level::Container))).unwrap_or(&a.id).to_string();
+            // the text a line belongs to: lines linked as one text, else its region or balloon,
+            // else itself
+            let chain = crate::assist::linked_text(page, &a.id);
+            let key = if chain.len() > 1 { chain[0].clone() } else { a.parent.as_deref().filter(|p| page.get(p).is_some_and(|x| matches!(x.level, Level::Region | Level::Container))).unwrap_or(&a.id).to_string() };
             match groups.iter_mut().find(|g| g.0 == key) {
                 Some(g) => g.1.push(a),
                 None => groups.push((key, vec![a])),
@@ -457,7 +459,7 @@ impl App {
     /// reads it into lines, text and character boxes.
     pub fn read_drawn_region(&mut self, lo: P, hi: P, ctx: &egui::Context) {
         if !self.usable(ZooId::Charspot) {
-            self.error("Reading a region needs charspot (muscgab/manga-ocr-charspot-base): AI → Models… has it.");
+            self.error("Reading a region needs charspot v2 (muscgab/manga-ocr-charspot-v2-base, or another size): AI → Models… has it.");
             self.models_ui.open = true;
             return;
         }
