@@ -70,6 +70,8 @@ pub enum Answer {
     Mirrored(Option<bool>),
     Occlusion(Option<Option<OcclusionLevel>>),
     QualityOk,
+    /// A free line stands alone (no text region on purpose).
+    StandsAlone,
     CharsPropose,
     CharsAccept,
     CharsRegenerate,
@@ -165,6 +167,7 @@ pub fn options(field: &str, a: &Annotation, page: &PageFile, cfg: &ProjectConfig
             ("Unknown".into(), Answer::Occlusion(None)),
         ],
         "quality" => vec![("No issues".into(), Answer::QualityOk)],
+        "parent" => vec![("Stands alone".into(), Answer::StandsAlone)],
         "char_boxes" => {
             let mut v = Vec::new();
             if !assist::chars_of(page, &a.id).is_empty() {
@@ -682,6 +685,7 @@ impl App {
                     }
                     Answer::Occlusion(None) => set_check(a, "occlusion", CheckState::Unknown, user, now, "", false),
                     Answer::QualityOk => ok(a, "quality"),
+                    Answer::StandsAlone => set_check(a, "parent", CheckState::Confirmed, user, now, "stands alone", false),
                     Answer::CharsSkip => set_check(a, "char_boxes", CheckState::NotApplicable, user, now, "", false),
                     Answer::OrderAccept => {
                         a.reading.get_or_insert_with(Default::default).source = Some(OrderSource::Manual);

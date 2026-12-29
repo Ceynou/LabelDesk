@@ -394,6 +394,10 @@ pub struct App {
     pub masks: mask_edit::MaskUi,
     pub model_masks: model_masks::ModelMasks,
     pub loose: paint_first::Loose,
+    /// The possible parent the pointer is on in the Structure list (outlined on the page).
+    pub parent_hover: Option<String>,
+    /// until when the wheel pans rather than zooms (its smoothed tail after Shift/Alt+wheel)
+    pub wheel_pan_until: f64,
     pub pipeline: pipeline::Pipeline,
     pub sheet: sheet::SheetUi,
     pub message: Option<(String, f64, bool)>,
@@ -530,6 +534,8 @@ impl App {
             model_masks: Default::default(),
             pipeline: Default::default(),
             loose: Default::default(),
+            parent_hover: None,
+            wheel_pan_until: 0.0,
             sheet: Default::default(),
             message: None,
             dialogs: Dialogs::default(),
@@ -768,7 +774,14 @@ impl App {
                 }
             }
         }
+        // an edit outside Review Mode reopens a completed page: it has to be checked again
+        let content_changed = page.annotations != base.annotations;
+        let reopened = content_changed && self.review.is_none() && page.completeness.complete;
+        if reopened {
+            page.completeness.complete = false;
+        }
         // what a parent now says flows down to what nobody set by hand
+        crate::assist::fix_parents(page);
         crate::assist::inherit(page, &user, &now);
         let id = page.page_id.clone();
         let snapshot = page.clone();
@@ -780,6 +793,9 @@ impl App {
         self.redo.clear();
         self.baseline = Some(snapshot);
         self.issues_dirty = true;
+        if reopened {
+            self.message = Some(("Changed outside Review Mode: the page is no longer marked complete, and the changed labels are to be reviewed again".into(), 0.0, false));
+        }
     }
 
     /// Run an explicit operation (approve, AI, merge…) as one undo step without counting it as a content edit.
@@ -790,6 +806,7 @@ impl App {
         let cfg = self.cfg();
         let before = self.cur()?.clone();
         let r = f(self.cur_mut()?, &cfg, &user, &now);
+        crate::assist::fix_parents(self.cur_mut()?);
         crate::assist::inherit(self.cur_mut()?, &user, &now);
         let after = self.cur()?.clone();
         if after != before {
@@ -817,6 +834,7 @@ impl App {
         let page = s.pages.get_mut(idx)?;
         let before = page.clone();
         let r = f(page, &cfg, &user, &now);
+        crate::assist::fix_parents(page);
         crate::assist::inherit(page, &user, &now);
         if *page != before {
             s.dirty.insert(before.page_id.clone());
@@ -1005,6 +1023,7 @@ impl App {
                         self.show_text_mask = true;
                     }
                     let res = ai::apply_run(&mut s.pages[i], run, &cfg);
+                    crate::assist::fix_parents(&mut s.pages[i]);
                     crate::assist::inherit(&mut s.pages[i], &self_user, &util::now());
                     if let Some(img) = &fit_img {
                         let added: Vec<String> = s.pages[i].inference_runs.last().map(|r| r.predictions.iter().filter(|p| p.status == PredictionStatus::Proposed && matches!(p.level, Some(Level::Char) | Some(Level::Line))).filter_map(|p| p.annotation_id.clone()).collect()).unwrap_or_default();
@@ -1312,6 +1331,15 @@ impl App {
     }
 
     pub fn mark_inspected(&mut self, complete: bool, no_text: bool) {
+        // a page with problems that block exports can't be complete
+        if complete {
+            let cfg = self.cfg();
+            let errors: Vec<String> = self.cur().map(|p| crate::validate::validate_page(&cfg, p, None).into_iter().filter(|i| i.severity == Severity::Error).map(|i| i.message).collect()).unwrap_or_default();
+            if !errors.is_empty() {
+                self.error(format!("Not complete yet: {} problem(s) to fix first ({}). View → Highlight problems, F8 goes to each.", errors.len(), errors[0]));
+                return;
+            }
+        }
         self.op(|page, _, user, now| {
             page.completeness.inspected = true;
             page.completeness.complete = complete;

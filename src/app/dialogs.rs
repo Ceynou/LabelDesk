@@ -579,7 +579,7 @@ impl App {
             }
         }
         egui::Window::new("Keyboard shortcuts").open(&mut open).default_width(420.0).vscroll(true).show(ctx, |ui| {
-            ui.label(RichText::new("Click a shortcut, then press the new key. 1–6 pick the level to draw; Space+drag moves the view; Esc cancels.").color(MUTED).size(11.5));
+            ui.label(RichText::new("Click a shortcut, then press the new key. 1–6 pick the level to draw; Space+drag moves the view, as do Shift+wheel (up and down) and Alt+wheel (sideways); Esc cancels.").color(MUTED).size(11.5));
             egui::Grid::new("keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                 for (id, name, _) in ACTIONS {
                     ui.label(name);

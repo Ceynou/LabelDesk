@@ -542,31 +542,65 @@ impl App {
             ui.label(RichText::new("Kept apart from any model score.").color(MUTED).size(11.0));
         });
 
+        let (mut hover_parent, mut parent_for_all): (Option<String>, Option<Option<String>>) = (None, None);
+        // the possible parents, told apart: those holding the label first, each with its order,
+        // what it holds and its text (or where it is)
         let candidates: Vec<(String, String)> = self
             .cur()
             .map(|p| {
-                p.annotations
+                let (lo, hi) = a.geometry.bounds();
+                let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+                let mut v: Vec<(bool, f64, String, String)> = p
+                    .annotations
                     .iter()
                     .filter(|x| x.id != a.id && crate::assist::parent_allowed(a.level, x.level))
                     .map(|x| {
-                        let t = x.text().replace('\n', " ");
-                        let cls = x.classes.iter().next().and_then(|c| cfg.class(c)).map(|c| c.name.clone()).unwrap_or_default();
-                        (x.id.clone(), format!("{} {} {}", x.level.name(), cls, t.chars().take(18).collect::<String>()))
+                        let holds = x.geometry.contains(c, 0.0);
+                        let (xl, xh) = x.geometry.bounds();
+                        let d = (((xl[0] + xh[0]) / 2.0 - c[0]).powi(2) + ((xl[1] + xh[1]) / 2.0 - c[1]).powi(2)).sqrt();
+                        let kids = p.annotations.iter().filter(|k| k.parent.as_deref() == Some(x.id.as_str())).count();
+                        let t: String = crate::assist::descendants(p, &x.id).iter().filter_map(|id| p.get(id)).filter(|k| matches!(k.level, Level::Line | Level::Word)).map(|k| k.text().replace('\n', " ")).collect::<Vec<_>>().join(" ");
+                        let t = if t.is_empty() { x.text().replace('\n', " ") } else { t };
+                        let what = if t.trim().is_empty() { format!("at {:.0}, {:.0}", xl[0], xl[1]) } else { format!("“{}”", t.chars().take(16).collect::<String>()) };
+                        let order = x.reading_order.map(|n| format!(" {n}")).unwrap_or_default();
+                        (holds, d, x.id.clone(), format!("{}{} {} · {kids} inside · {what}{}", if holds { "✔ " } else { "" }, x.level.name(), order, ""))
                     })
-                    .collect()
+                    .collect();
+                v.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.total_cmp(&y.1)));
+                v.into_iter().map(|(_, _, id, label)| (id, label)).collect()
             })
             .unwrap_or_default();
         CollapsingHeader::new("Structure and reading order").default_open(true).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Inside").color(MUTED));
                 let cur = a.parent.as_ref().and_then(|p| candidates.iter().find(|c| &c.0 == p)).map(|c| c.1.clone()).unwrap_or_else(|| "the page".into());
-                egui::ComboBox::from_id_salt("parent").width(230.0).selected_text(cur).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut a.parent, None, "the page");
+                let before = a.parent.clone();
+                egui::ComboBox::from_id_salt("parent").width(260.0).selected_text(cur).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut a.parent, None, "the page (no parent)");
                     for (id, label) in &candidates {
-                        ui.selectable_value(&mut a.parent, Some(id.clone()), label);
+                        let r = ui.selectable_value(&mut a.parent, Some(id.clone()), label);
+                        if r.hovered() {
+                            hover_parent = Some(id.clone());
+                        }
                     }
                 });
+                if a.parent != before {
+                    a.provenance.fields.insert("parent".into(), FieldState::Manual);
+                    parent_for_all = Some(a.parent.clone());
+                }
             });
+            ui.label(RichText::new("✔ holds this label on the page. Labels lying inside a box go into it by themselves; what you choose here is kept. With several selected, all go there.").color(MUTED).size(10.5));
+            let free = matches!(a.level, Level::Line | Level::Word) && self.cur().is_some_and(|p| !crate::assist::has_ancestor(p, &a, Level::Region));
+            if free {
+                let mut alone = crate::assist::stands_alone(&a);
+                if ui.checkbox(&mut alone, "Stands alone: in no text region on purpose").changed() {
+                    if alone {
+                        crate::assist::set_check(&mut a, "parent", CheckState::Confirmed, &self.user(), &util::now(), "stands alone", false);
+                    } else {
+                        a.checks.remove("parent");
+                    }
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Reading order").color(MUTED));
                 let mut has = a.reading_order.is_some();
@@ -683,6 +717,21 @@ impl App {
         });
 
         self.write_back(&orig, a);
+        self.parent_hover = hover_parent;
+        // the same parent for every selected label of that level
+        if let Some(parent) = parent_for_all {
+            let others: Vec<String> = self.selection.iter().filter(|id| **id != orig.id && self.ann(id).is_some_and(|x| x.level == orig.level)).cloned().collect();
+            if !others.is_empty() {
+                self.op(move |p, _, _, _| {
+                    for id in &others {
+                        if let Some(x) = p.get_mut(id) {
+                            x.parent = parent.clone();
+                            x.provenance.fields.insert("parent".into(), FieldState::Manual);
+                        }
+                    }
+                });
+            }
+        }
     }
 
     fn tab_review(&mut self, ui: &mut Ui) {

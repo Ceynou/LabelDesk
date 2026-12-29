@@ -668,3 +668,45 @@ fn characters_are_suggested_their_lines_reading_and_lines_link_without_a_box() {
     assist::unlink_lines(page, &[a.clone()]);
     assert_eq!(assist::linked_text(page, &b).len(), 1);
 }
+
+#[test]
+fn labels_go_into_the_box_that_holds_them_unless_a_person_chose() {
+    let (mut s, _d) = sample("parents");
+    let page = &mut s.pages[0];
+    let pid = page.page_id.clone();
+    // a region and three lines inside it with no parent (drawn before the region, or the
+    // region was deleted and drawn again)
+    page.annotations.push(Annotation::new("R".into(), Level::Region, &pid, Geometry::Box { x: 20.0, y: 1200.0, w: 200.0, h: 80.0, rotation_deg: 0.0 }, "t", "now"));
+    for (k, x) in [30.0, 90.0, 150.0].iter().enumerate() {
+        page.annotations.push(Annotation::new(format!("L{k}"), Level::Line, &pid, Geometry::Box { x: *x, y: 1210.0, w: 50.0, h: 60.0, rotation_deg: 0.0 }, "t", "now"));
+    }
+    // and one whose parent was deleted
+    let mut d = Annotation::new("D".into(), Level::Line, &pid, Geometry::Box { x: 40.0, y: 1215.0, w: 10.0, h: 10.0, rotation_deg: 0.0 }, "t", "now");
+    d.parent = Some("gone".into());
+    page.annotations.push(d);
+    assert!(assist::fix_parents(page) >= 4);
+    for id in ["L0", "L1", "L2", "D"] {
+        assert_eq!(page.get(id).unwrap().parent.as_deref(), Some("R"), "{id}");
+    }
+    // a parent chosen by hand stays, even outside
+    let l = page.get_mut("L0").unwrap();
+    l.parent = None;
+    l.provenance.fields.insert("parent".into(), FieldState::Manual);
+    assert_eq!(assist::fix_parents(page), 0);
+    assert!(page.get("L0").unwrap().parent.is_none());
+    // a free line confirmed to stand alone stays free; others are asked about it
+    let mut free = Annotation::new("F".into(), Level::Line, &pid, Geometry::Box { x: 600.0, y: 1250.0, w: 40.0, h: 20.0, rotation_deg: 0.0 }, "t", "now");
+    free.transcription = Some(Transcription { text: "x".into(), ..Default::default() });
+    page.annotations.push(free);
+    let cfg = s.manifest.config.clone();
+    let page = &mut s.pages[0];
+    assert!(assist::needs(page.get("F").unwrap(), page, &cfg).iter().any(|n| n.field == "parent"), "a free line is asked about");
+    assist::set_check(page.get_mut("F").unwrap(), "parent", CheckState::Confirmed, "you", "now", "stands alone", false);
+    assert!(!assist::needs(page.get("F").unwrap(), page, &cfg).iter().any(|n| n.field == "parent"));
+    // resetting a review drops approvals and answers, keeps comments
+    let a = page.get_mut("F").unwrap();
+    a.review.state = ReviewState::HumanReviewed;
+    a.review.notes.push(ReviewNote { kind: NoteKind::Comment, dimension: None, by: "you".into(), at: "now".into(), text: "hi".into(), resolved: None, resolution: String::new() });
+    assist::reset_review(a);
+    assert!(a.review.state == ReviewState::Draft && a.checks.is_empty() && a.review.notes.len() == 1);
+}

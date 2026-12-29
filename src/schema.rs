@@ -1363,13 +1363,14 @@ impl Default for ReadingConventions {
 }
 
 /// Fields offered by the quick review checklist.
-pub const QUICK_FIELDS: [(&str, &str); 14] = [
+pub const QUICK_FIELDS: [(&str, &str); 15] = [
     ("geometry", "Box shape"),
     ("transcription", "Transcription"),
     ("recognizability", "Legibility"),
     ("classes", "Text type"),
     ("language", "Language"),
     ("script", "Script (writing system)"),
+    ("parent", "In a text region, or standing alone"),
     ("direction", "Writing direction"),
     ("mirrored", "Mirrored"),
     ("occlusion", "Occlusion"),
@@ -1432,7 +1433,7 @@ fn default_straighten() -> f64 {
 impl Default for QuickReviewPolicy {
     fn default() -> Self {
         QuickReviewPolicy {
-            required_fields: ["transcription", "recognizability", "classes", "language", "script", "direction", "char_boxes", "reading_order"].iter().map(|s| s.to_string()).collect(),
+            required_fields: ["transcription", "recognizability", "classes", "language", "script", "direction", "parent", "char_boxes", "reading_order"].iter().map(|s| s.to_string()).collect(),
             field_levels: BTreeMap::new(),
             confirm_inferred_individually: false,
             allow_batch_metadata: true,

@@ -327,6 +327,29 @@ line's reading at that place one click away (**L** takes it; Enter takes it when
 confirmed, are taken on by the labels inside it (lines, words, characters) unless set on them
 by hand: a region confirmed as English makes its lines and their characters English.
 
+**Which label is inside which**: a label goes into the smallest box of the level above that holds
+its centre, kept up to date as you draw, move, delete or regroup (a line you draw inside a region
+belongs to it). It is left alone when you chose its parent yourself, or when two boxes of the same
+level could both hold it (then you choose). A line in no region and no balloon is asked once
+whether it **stands alone** on purpose. In the side panel, **Structure → Inside** lists the
+possible parents with their level, number, size and text (the one holding the label first, hover
+one to outline it on the page); choosing one there applies to every selected label of that level.
+
+**Reading order tool** (outside Review Mode): click a label and the page shows only its parent
+and the labels beside it; click them all in order before another parent's (a click on something
+inside one of them counts as that label; Esc stops).
+
+**Starting over**: Edit → **Reset the review of the selection** (or **…and what is inside**)
+puts the selected labels back to unreviewed, keeping their notes.
+
+**A complete page stays complete only while it is unchanged**: an edit outside Review Mode marks
+the page as not complete and its changed labels as to be reviewed again, and a page with errors
+can't be marked complete. **Review → AI proposals not yet accepted or rejected** lists every
+proposal still open, on all pages.
+
+**Moving the view**: the wheel zooms; **Shift+wheel** moves the view up and down, **Alt+wheel**
+sideways.
+
 
 | Pass | What you do |
 |---|---|

@@ -346,7 +346,7 @@ impl App {
         let page = self.cur()?;
         let related: std::collections::HashSet<&str> = self.selection.iter().map(|x| x.as_str()).collect();
         let zoom = self.view.zoom;
-        let focus = self.review_focus();
+        let focus = self.canvas_focus();
         page.annotations
             .iter()
             .filter(|a| self.visible(a) && a.geometry.contains(p, tol))
@@ -431,8 +431,69 @@ impl App {
         Some((a.id.clone(), h))
     }
 
+    /// What the page shows: while ordering a parent's labels, that parent and its labels only;
+    /// else Review Mode's focus.
+    pub fn canvas_focus(&self) -> Option<std::collections::HashSet<String>> {
+        if self.tool == Tool::Order {
+            if let (Some(parent), Some(page)) = (self.order_parent.clone(), self.cur()) {
+                let cfg = self.cfg();
+                let kids = crate::assist::ordered_children(page, &cfg, parent.as_deref());
+                if self.order_next as usize <= kids.len() {
+                    let mut s: std::collections::HashSet<String> = kids.iter().map(|a| a.id.clone()).collect();
+                    s.extend(parent);
+                    return Some(s);
+                }
+            }
+        }
+        self.review_focus()
+    }
+
+    #[cfg(test)]
+    pub fn assign_order_for_test(&mut self, id: &str, ctx: &egui::Context) {
+        self.assign_order(id, ctx);
+    }
+
     fn assign_order(&mut self, id: &str, ctx: &egui::Context) {
-        let Some(a) = self.ann(id).cloned() else { return };
+        let Some(mut a) = self.ann(id).cloned() else { return };
+        // a click on a character orders its line
+        while a.level == Level::Char {
+            match a.parent.as_deref().and_then(|p| self.ann(p)).cloned() {
+                Some(p) => a = p,
+                None => return,
+            }
+        }
+        // one parent at a time: its labels are clicked in order before another parent's
+        let cfg = self.cfg();
+        let group = |app: &App, parent: &Option<String>| app.cur().map(|p| crate::assist::ordered_children(p, &cfg, parent.as_deref()).len()).unwrap_or(0);
+        // a click lands on the smallest label under the pointer: inside an unfinished group, a
+        // label within one of its members counts as that member; elsewhere, a label that is
+        // alone in its parent (nothing to order) counts as the parent
+        let active = self.order_parent.clone().filter(|cur| self.order_next > 1 && self.order_next <= group(self, cur) as u32);
+        loop {
+            let up = match &active {
+                Some(cur) => &a.parent != cur,
+                None => group(self, &a.parent) < 2,
+            };
+            match a.parent.as_deref().and_then(|p| self.ann(p)).cloned().filter(|_| up) {
+                Some(p) => a = p,
+                None => break,
+            }
+        }
+        let id = a.id.clone();
+        let id = id.as_str();
+        if let Some(cur) = self.order_parent.clone() {
+            let total = group(self, &cur);
+            if cur != a.parent && self.order_next > 1 && self.order_next <= total as u32 {
+                let left = total as u32 + 1 - self.order_next;
+                let inside = cur.as_deref().and_then(|p| self.ann(p)).map(|p| format!("inside this {}", p.level.name().to_lowercase())).unwrap_or_else(|| "at the top of the page".into());
+                self.flash(format!("Finish the order {inside} first: {left} label(s) left (Esc stops)"), ctx);
+                return;
+            }
+        }
+        if crate::assist::is_unordered(&a, &cfg) {
+            self.flash("This label is read outside the order (its text type)", ctx);
+            return;
+        }
         let fresh = self.order_parent.as_ref() != Some(&a.parent);
         if fresh {
             self.order_parent = Some(a.parent.clone());
@@ -455,7 +516,12 @@ impl App {
         }
         self.commit();
         self.order_next += 1;
-        self.flash(format!("Reading order {n} set. Keep clicking in reading order; Esc to stop."), ctx);
+        let total = group(self, &parent);
+        if n as usize >= total {
+            self.flash(format!("All {total} in order. Click a label elsewhere to order the labels around it."), ctx);
+        } else {
+            self.flash(format!("Reading order {n} of {total} set; keep clicking in reading order (Esc stops)."), ctx);
+        }
     }
 
     fn link_to(&mut self, target: &str, ctx: &egui::Context) {
@@ -496,7 +562,10 @@ impl App {
             for id in &sel {
                 if let Some(a) = page.get_mut(id) {
                     match &rel {
-                        None => a.parent = Some(target.clone()),
+                        None => {
+                            a.parent = Some(target.clone());
+                            a.provenance.fields.insert("parent".into(), FieldState::Manual);
+                        }
                         Some(kind) => {
                             if kind == crate::assist::FURIGANA_OF {
                                 // furigana reads with its base and leaves the reading sequence
@@ -642,10 +711,45 @@ impl App {
         // Shift or Ctrl adds to / removes from the selection
         let multi = shift || cmd;
         if let Some(pp) = resp.hover_pos() {
-            let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            let f = zd * (scroll * 0.0025).exp();
-            if (f - 1.0).abs() > 1e-4 {
-                self.zoom_by(f, Some(pp - rect.min));
+            let (d, zd, now) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.time));
+            // Shift+wheel moves the view up and down, Alt+wheel sideways; the wheel alone zooms.
+            // The wheel's own events are read (with the keys held at that moment), so the view
+            // moves at once, and the smoothed tail that follows doesn't zoom.
+            let page_h = rect.height();
+            let pans: Vec<(Vec2, Modifiers)> = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { unit, delta, modifiers, .. } if (modifiers.shift || modifiers.alt) && !modifiers.command => {
+                            let k = match unit {
+                                egui::MouseWheelUnit::Point => 1.0,
+                                egui::MouseWheelUnit::Line => 50.0,
+                                egui::MouseWheelUnit::Page => page_h,
+                            };
+                            Some((*delta * k, *modifiers))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for (delta, m) in &pans {
+                let amount = if delta.y.abs() >= delta.x.abs() { delta.y } else { delta.x };
+                if m.shift {
+                    self.view.offset.y += amount;
+                } else {
+                    self.view.offset.x += amount;
+                }
+                self.view.fitted = false;
+                self.wheel_pan_until = now + 0.4;
+            }
+            if pans.is_empty() && now >= self.wheel_pan_until && !shift && !alt {
+                let f = zd * (d.y * 0.0025).exp();
+                if (f - 1.0).abs() > 1e-4 {
+                    self.zoom_by(f, Some(pp - rect.min));
+                }
+            } else if pans.is_empty() && zd != 1.0 {
+                // pinch and Ctrl+wheel still zoom
+                self.zoom_by(zd, Some(pp - rect.min));
             }
         }
         let xf = Xf { origin: rect.min, offset: self.view.offset, zoom: self.view.zoom };
@@ -1038,7 +1142,7 @@ impl App {
             anns.sort_by_key(|(a, _)| a.level);
             let mut tags = Vec::new();
             let rv_active = self.review.as_ref().is_none_or(|r| r.active_border);
-            let focus = self.review_focus();
+            let focus = self.canvas_focus();
             let problems: std::collections::HashSet<&str> = if self.show_problems { self.issues.iter().filter(|i| i.page_id == page.page_id).filter_map(|i| i.annotation_id.as_deref()).collect() } else { Default::default() };
             for (a, sr) in &anns {
                 let col = ann_color(&cfg, a);
@@ -1320,6 +1424,12 @@ impl App {
         }
 
         // handles
+        // the possible parent pointed at in the Structure list
+        if let Some(a) = self.parent_hover.take().and_then(|id| self.ann(&id).cloned()) {
+            let pts: Vec<Pos2> = a.geometry.outline().iter().map(|p| xf.s(*p)).collect();
+            painter.add(egui::Shape::closed_line(pts.clone(), Stroke::new(5.0, Color32::from_black_alpha(160))));
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(3.0, Color32::from_rgb(255, 214, 64))));
+        }
         // in review, wherever shapes can be edited (box passes): the handles show, the round one
         // turns the box
         if self.selection.len() == 1 && (self.review.as_ref().is_none_or(|r| r.geometry_edit) || self.review_edits()) {

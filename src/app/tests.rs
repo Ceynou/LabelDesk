@@ -28,6 +28,12 @@ impl H {
 
     fn frame(&mut self, events: Vec<Event>) {
         self.t += 0.05;
+        // a wheel event's modifiers are held down for that frame, as on a real keyboard
+        let mut events = events;
+        if let Some(m) = events.iter().find_map(|e| if let Event::MouseWheel { modifiers, .. } = e { Some(*modifiers) } else { None }) {
+            events.insert(0, Event::ModifiersChanged(m));
+            events.push(Event::ModifiersChanged(Modifiers::NONE));
+        }
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500.0, 940.0))), time: Some(self.t), events, ..Default::default() };
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| app.frame_ui(ui));
@@ -1839,4 +1845,57 @@ fn nothing_to_order_means_no_order_step_and_labels_with_nothing_open_approve_tog
     let cfg = h.app.cfg();
     let steps = crate::assist::page_steps(h.page(), &cfg, &[Pass::ReadingOrder], None, false, false);
     assert!(steps.iter().all(|i| i.annotation_id.is_some()), "no step for the page's top level: {steps:?}");
+}
+
+#[test]
+fn the_order_tool_keeps_to_one_parent_until_its_labels_are_done() {
+    let mut h = H::new("order-parent");
+    let cfg = h.app.cfg();
+    let page = h.page().clone();
+    // a parent with at least two labels to order, and a label of another parent
+    let parent = page.annotations.iter().find(|a| crate::assist::ordered_children(&page, &cfg, Some(&a.id)).len() >= 2).unwrap().id.clone();
+    let kids: Vec<String> = crate::assist::ordered_children(&page, &cfg, Some(&parent)).iter().map(|a| a.id.clone()).collect();
+    let other = page.annotations.iter().find(|a| a.parent.as_deref() != Some(parent.as_str()) && a.level != Level::Char && !crate::assist::is_unordered(a, &cfg) && a.id != parent).unwrap().id.clone();
+    h.app.set_tool(Tool::Order);
+    let centre = |h: &H, id: &str| {
+        let (lo, hi) = h.page().get(id).unwrap().geometry.bounds();
+        [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]
+    };
+    let c0 = centre(&h, &kids[0]);
+    h.click(c0);
+    let focus = h.app.canvas_focus().expect("focused on the parent");
+    assert!(focus.contains(&parent) && kids.iter().all(|k| focus.contains(k)) && !focus.contains(&other));
+    // a label of another parent is refused until this one is done
+    let before = h.page().get(&other).unwrap().reading_order;
+    h.app.selection.clear();
+    let ctx = h.ctx.clone();
+    h.app.assign_order_for_test(&other, &ctx);
+    assert_eq!(h.page().get(&other).unwrap().reading_order, before);
+    for k in &kids[1..] {
+        let c = centre(&h, k);
+        h.click(c);
+    }
+    assert!(h.app.canvas_focus().is_none() || h.app.review.is_some(), "done: the page shows everything again");
+}
+
+#[test]
+fn edits_outside_review_reopen_a_complete_page_and_problems_block_completion() {
+    let mut h = H::new("reopen");
+    h.app.op(|p, _, _, _| p.completeness.complete = true);
+    let id = line_id(&h, "いらっしゃいませ");
+    h.app.cur_mut().unwrap().get_mut(&id).unwrap().transcription.as_mut().unwrap().text = "いらっしゃい".into();
+    h.app.commit();
+    assert!(!h.page().completeness.complete, "the page has to be checked again");
+    // the wheel with Shift moves the view, without zooming
+    let (z, off) = (h.app.view.zoom, h.app.view.offset);
+    let c = h.app.canvas_rect.center();
+    h.frame(vec![Event::PointerMoved(c), Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 40.0), modifiers: Modifiers::SHIFT, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel }]);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert_eq!(h.app.view.zoom, z, "no zoom");
+    assert_ne!(h.app.view.offset, off, "the view moved");
+    // open proposals can be listed
+    h.app.list_open_proposals();
+    assert!(h.app.find.open);
 }

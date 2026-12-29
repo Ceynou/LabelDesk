@@ -715,3 +715,31 @@ impl App {
         }
     }
 }
+
+impl App {
+    /// The selected labels (and, when asked, everything inside them) are to be reviewed again.
+    pub fn reset_review_selection(&mut self, inside: bool, ctx: &egui::Context) {
+        let sel = self.selection.clone();
+        let n = self
+            .op(move |p, _, _, _| {
+                let mut ids = sel.clone();
+                if inside {
+                    for id in &sel {
+                        ids.extend(assist::descendants(p, id));
+                    }
+                }
+                ids.sort();
+                ids.dedup();
+                let mut n = 0;
+                for id in &ids {
+                    if let Some(a) = p.get_mut(id) {
+                        assist::reset_review(a);
+                        n += 1;
+                    }
+                }
+                n
+            })
+            .unwrap_or(0);
+        self.flash(format!("{n} label(s) are to be reviewed again (Ctrl+Z undoes)"), ctx);
+    }
+}

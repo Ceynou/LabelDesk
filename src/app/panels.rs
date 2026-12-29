@@ -198,6 +198,14 @@ impl App {
                     self.propose_or_accept_chars(&ctx);
                     ui.close();
                 }
+                if ui.add_enabled(n > 0, egui::Button::new("Reset the review of the selection")).on_hover_text("Approvals and answers are dropped: the labels are to be reviewed again (comments stay)").clicked() {
+                    self.reset_review_selection(false, &ctx);
+                    ui.close();
+                }
+                if ui.add_enabled(n > 0, egui::Button::new("Reset the review of the selection and what is inside")).clicked() {
+                    self.reset_review_selection(true, &ctx);
+                    ui.close();
+                }
                 let lines_sel = self.selection.iter().filter(|id| self.ann(id).is_some_and(|a| matches!(a.level, Level::Line | Level::Word | Level::Region))).count();
                 if ui.add_enabled(lines_sel >= 2, egui::Button::new("Link the selected lines as one text (no box)")).on_hover_text("For lines that go together but are spread out (a title over the cover): they are linked in reading order, with no region drawn around them").clicked() {
                     let ids = self.selection.clone();
@@ -403,6 +411,11 @@ impl App {
                         self.enter_review(&ctx);
                     }
                 }
+                let open_n: usize = self.pages().iter().map(|p| p.annotations.iter().filter(|a| a.review.state == ReviewState::AiProposed).count()).sum();
+                if ui.add_enabled(open_n > 0, egui::Button::new(format!("AI proposals not yet accepted or rejected ({open_n})…"))).on_hover_text("Lists them across every page (Find): click one to go to it; select them to accept (Y) or reject (X) in bulk").clicked() {
+                    self.list_open_proposals();
+                    ui.close();
+                }
                 if ui.add_enabled(has, egui::Button::new(format!("Transcription sheet…   {}", self.settings.shortcut("sheet")))).on_hover_text("Every line of the page at once, picture beside text; lines two models read the same way start ticked").clicked() {
                     self.sheet.open = true;
                     ui.close();
@@ -509,7 +522,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 14.0;
             let (name, hint) = match self.tool {
                 Tool::Select => ("Select", "Click to select, Shift+click to add, drag empty space to select several. Drag handles to reshape; the round handle rotates a box."),
-                Tool::Pan => ("Move view", "Drag to move. Scroll to zoom. Space+drag works with any tool."),
+                Tool::Pan => ("Move view", "Drag to move. Scroll to zoom; Shift+scroll moves up and down, Alt+scroll sideways. Space+drag works with any tool."),
                 Tool::Box => ("Box", "Drag to draw a box at the chosen level. Rotate it afterwards with its round handle."),
                 Tool::Quad => ("Quadrilateral", "Click four corners in order TL, TR, BR, BL (or drag a rectangle and move its corners)."),
                 Tool::Polygon => ("Polygon", "Click corners; click the first corner or double-click to close. Alt+click a corner removes it."),

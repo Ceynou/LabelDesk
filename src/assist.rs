@@ -1169,8 +1169,24 @@ pub fn applicable(field: &str, a: &Annotation, page: &PageFile, cfg: &ProjectCon
         "reading_order" => !is_unordered(a, cfg) && siblings(page, a, cfg) > 1 && a.reading.as_ref().and_then(|r| r.mark).is_none(),
         "perspective" => a.rectification.is_some() || a.classes.contains("diegetic") || a.classes.contains("signage"),
         "confidence" => a.level.is_text(),
+        // a line or word outside every text region: in one, or standing alone on purpose
+        "parent" => matches!(a.level, Level::Line | Level::Word) && !has_ancestor(page, a, Level::Region) && !has_ancestor(page, a, Level::Container),
         _ => true,
     }
+}
+
+/// `a` lies (at any depth) inside a label of `level`.
+pub fn has_ancestor(page: &PageFile, a: &Annotation, level: Level) -> bool {
+    let (mut cur, mut guard) = (a.parent.clone(), 0);
+    while let (Some(p), true) = (cur, guard < 16) {
+        guard += 1;
+        match page.get(&p) {
+            Some(x) if x.level == level => return true,
+            Some(x) => cur = x.parent.clone(),
+            None => return false,
+        }
+    }
+    false
 }
 
 fn check_state(a: &Annotation, f: &str) -> Option<CheckState> {
@@ -1232,6 +1248,11 @@ pub fn needs(a: &Annotation, page: &PageFile, cfg: &ProjectConfig) -> Vec<Need> 
                     push(field, NeedKind::Missing, "what kind of text is it?".into(), s);
                 } else if inferred {
                     push(field, NeedKind::Unverified, format!("inferred ({src})"), None);
+                }
+            }
+            "parent" => {
+                if st != Some(CheckState::Confirmed) {
+                    push(field, NeedKind::Missing, "in no text region: put it in one (select it with its neighbours, Ctrl+G), or confirm it stands alone".into(), None);
                 }
             }
             "language" => {
@@ -2363,6 +2384,7 @@ pub fn group_into(page: &mut PageFile, ids: &[String], cfg: &ProjectConfig, user
     for m in &members {
         if let Some(x) = page.get_mut(&m.id) {
             x.parent = Some(id.clone());
+            x.provenance.fields.insert("parent".into(), FieldState::Manual);
         }
     }
     Some((id, level, members.len()))
@@ -3346,4 +3368,92 @@ pub fn usual_levels(field: &str) -> BTreeSet<Level> {
         _ => &[Level::Region, Level::Line, Level::Word, Level::Char],
     };
     v.iter().copied().collect()
+}
+
+// ------------------------------------------------------------------ parents by containment
+
+/// The parent was chosen by a person (link tool, the Structure list, grouping): kept as is.
+pub fn parent_by_hand(a: &Annotation) -> bool {
+    matches!(a.provenance.fields.get("parent"), Some(FieldState::Manual))
+}
+
+/// A free line confirmed to stand alone (no text region on purpose).
+pub fn stands_alone(a: &Annotation) -> bool {
+    a.checks.get("parent").is_some_and(|c| c.state == CheckState::Confirmed)
+}
+
+/// The tightest label that can hold `a` and contains its centre: the smallest one of the finest
+/// level. `Err(())` when two labels of that level hold it equally (overlapping boxes): then a
+/// person has to choose.
+pub fn best_parent(page: &PageFile, a: &Annotation) -> Result<Option<String>, ()> {
+    let (lo, hi) = a.geometry.bounds();
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let mut cands: Vec<&Annotation> = page.annotations.iter().filter(|x| x.id != a.id && parent_allowed(a.level, x.level) && x.geometry.contains(c, 0.0)).collect();
+    if cands.is_empty() {
+        return Ok(None);
+    }
+    // the finest level first, then the smallest
+    cands.sort_by(|x, y| y.level.rank().cmp(&x.level.rank()).then(x.geometry.area().total_cmp(&y.geometry.area())));
+    let best = cands[0];
+    // another of the same level that does not lie inside the best one: ambiguous
+    let rival = cands.iter().skip(1).filter(|x| x.level == best.level).any(|x| {
+        let (xl, xh) = x.geometry.bounds();
+        !best.geometry.contains([(xl[0] + xh[0]) / 2.0, (xl[1] + xh[1]) / 2.0], 0.0) || !x.geometry.contains([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], 0.0)
+    });
+    if rival {
+        return Err(());
+    }
+    Ok(Some(best.id.clone()))
+}
+
+/// Parents follow containment: a label whose parent is missing (never set, or deleted), or that
+/// no longer lies inside its parent, goes into the tightest label holding it, unless a person
+/// chose its parent or confirmed it stands alone; overlapping candidates are left to a person.
+/// Returns the labels moved.
+pub fn fix_parents(page: &mut PageFile) -> usize {
+    let ids: Vec<String> = page.annotations.iter().filter(|a| a.level != Level::Page).map(|a| a.id.clone()).collect();
+    let mut moved = 0;
+    for id in ids {
+        let Some(a) = page.get(&id).cloned() else { continue };
+        let dangling = a.parent.as_deref().is_some_and(|p| page.get(p).is_none());
+        if parent_by_hand(&a) && !dangling {
+            continue;
+        }
+        let outside = a.parent.as_deref().and_then(|p| page.get(p)).is_some_and(|p| {
+            let (lo, hi) = a.geometry.bounds();
+            !p.geometry.contains([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], 1.0)
+        });
+        if a.parent.is_some() && !dangling && !outside {
+            continue;
+        }
+        if a.parent.is_none() && stands_alone(&a) {
+            continue;
+        }
+        let new = match best_parent(page, &a) {
+            Ok(p) => p,
+            Err(()) => {
+                if dangling {
+                    None
+                } else {
+                    continue;
+                }
+            }
+        };
+        if new != a.parent {
+            if let Some(x) = page.get_mut(&id) {
+                x.parent = new;
+                moved += 1;
+            }
+        }
+    }
+    moved
+}
+
+/// Back to "to be reviewed": approvals, gold and the answers a person gave are dropped (comments
+/// are kept); a model's untouched proposal becomes a proposal again, anything else a draft.
+pub fn reset_review(a: &mut Annotation) {
+    let notes = std::mem::take(&mut a.review.notes);
+    let proposal = a.provenance.origin == Origin::Ai && a.provenance.fields.values().all(|f| matches!(f, FieldState::Proposed | FieldState::Inferred));
+    a.review = Review { state: if proposal { ReviewState::AiProposed } else { ReviewState::Draft }, notes, ..Default::default() };
+    a.checks.clear();
 }

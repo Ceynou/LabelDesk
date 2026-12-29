@@ -612,3 +612,13 @@ impl App {
         });
     }
 }
+
+impl App {
+    /// The AI proposals nobody accepted or rejected yet, on every page, as search results.
+    pub fn list_open_proposals(&mut self) {
+        self.find.conds = vec![Cond { crit: Crit::State(ReviewState::AiProposed), not: false }];
+        self.find.scope = FindScope::AllPages;
+        self.find.open = true;
+        self.run_find();
+    }
+}
