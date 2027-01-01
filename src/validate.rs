@@ -205,22 +205,22 @@ pub fn validate_page(cfg: &ProjectConfig, page: &PageFile, assets_ok: Option<&st
         }
     }
 
-    // reading order among siblings
-    let mut groups: BTreeMap<Option<&str>, Vec<&Annotation>> = BTreeMap::new();
-    for a in &page.annotations {
-        groups.entry(a.parent.as_deref()).or_default().push(a);
+    // reading order: one sequence per parent (characters: their own inside their line)
+    let mut groups: BTreeMap<(Option<&str>, bool), Vec<&Annotation>> = BTreeMap::new();
+    for a in page.annotations.iter().filter(|a| crate::assist::in_sequence(page, a, cfg)) {
+        groups.entry((a.parent.as_deref(), a.level == Level::Char)).or_default().push(a);
     }
-    for (parent, kids) in &groups {
-        let ordered: Vec<u32> = kids.iter().filter(|a| !crate::assist::is_unordered(a, cfg)).filter_map(|a| a.reading_order).collect();
+    for ((parent, _), kids) in &groups {
+        let ordered: Vec<u32> = kids.iter().filter_map(|a| a.reading_order).collect();
         let mut seen = BTreeSet::new();
         for a in kids {
             if let Some(r) = a.reading_order {
-                if !seen.insert((a.level, r)) {
+                if !seen.insert(r) {
                     o.push("reading_order", Some(&a.id), format!("{}: reading order {r} is used twice", label(a)));
                 }
             }
         }
-        let text_kids = kids.iter().filter(|a| (a.level != Level::Panel || parent.is_none()) && !crate::assist::is_unordered(a, cfg)).count();
+        let text_kids = kids.len();
         if !ordered.is_empty() && ordered.len() < text_kids {
             let under = parent.and_then(|p| ids.get(p)).map(|p| label(p)).unwrap_or_else(|| "the page".into());
             o.push("reading_order_partial", parent.map(|s| s), format!("{} of {} items in {under} have a reading order", ordered.len(), text_kids));

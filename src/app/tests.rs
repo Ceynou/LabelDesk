@@ -1232,7 +1232,8 @@ fn pre_annotation_runs_the_local_models_in_order() {
     let lines = page.annotations.iter().filter(|a| a.level == Level::Line && !a.text().is_empty()).count();
     let read_twice = page.annotations.iter().filter(|a| a.level == Level::Line && crate::assist::second_reading(&page, a).is_some()).count();
     assert_eq!(read_twice, lines, "every line was read twice");
-    assert!(page.annotations.iter().filter(|a| a.level == Level::Line).all(|a| a.reading_order.is_some()), "reading order suggested");
+    let cfg = h.app.cfg();
+    assert!(page.annotations.iter().filter(|a| a.level == Level::Line && crate::assist::in_sequence(&page, a, &cfg)).all(|a| a.reading_order.is_some()), "reading order suggested");
     // charspot read the regions' crops into lines: the first balloon's two columns
     for t in ["どうして", "ここに?"] {
         assert!(page.annotations.iter().any(|a| a.level == Level::Line && crate::assist::same_reading(a.text(), t)), "line {t} from its region");
@@ -1525,7 +1526,7 @@ fn a_page_whose_labels_were_all_deleted_is_to_do_again() {
     });
     let todo: Vec<usize> = (0..h.app.pages().len()).filter(|&i| h.app.pages()[i].annotations.iter().all(|a| a.level == Level::Page)).collect();
     assert!(todo.contains(&h.app.page), "the emptied page is to do");
-    h.app.settings.pipeline = pipeline::Steps { panels: None, balloons: None, regions: None, sfx: None, read: false, second: false, order: true, check: false, fit: false };
+    h.app.settings.pipeline = pipeline::Steps { panels: None, balloons: None, regions: None, sfx: None, read: false, second: false, order: true, check: false, fit: false, model_lines: true, actions: Vec::new() };
     let ctx = h.ctx.clone();
     h.app.pre_annotate_todo(&ctx);
     let msg = h.app.message.as_ref().map(|m| m.0.clone()).unwrap_or_default();
@@ -1741,7 +1742,8 @@ fn split_follows_the_writing_direction() {
     let a = h.page().get(&h.app.selection[0]).unwrap().clone();
     let b = h.page().get(&h.app.selection[1]).unwrap().clone();
     let ((alo, ahi), (blo, _)) = (a.geometry.bounds(), b.geometry.bounds());
-    assert!((ahi[0] - alo[0] - 300.0).abs() < 1.0 && (ahi[1] - alo[1] - 40.0).abs() < 1.0, "a row, full width: {alo:?} {ahi:?}");
+    // the cut moves to the thinnest ink within a third of a part of the middle
+    assert!((ahi[0] - alo[0] - 300.0).abs() < 1.0 && (ahi[1] - alo[1] - 40.0).abs() < 14.0, "a row, full width: {alo:?} {ahi:?}");
     assert!(blo[1] > alo[1] + 30.0, "the second row below");
     assert_eq!((a.text(), b.text()), ("ONE", "TWO"));
 }
@@ -1898,4 +1900,138 @@ fn edits_outside_review_reopen_a_complete_page_and_problems_block_completion() {
     // open proposals can be listed
     h.app.list_open_proposals();
     assert!(h.app.find.open);
+}
+
+#[test]
+fn split_into_several_rows_and_take_a_page_out() {
+    let mut h = H::new("split-n");
+    let id = h.app.new_annotation(Geometry::Box { x: 40.0, y: 40.0, w: 300.0, h: 90.0, rotation_deg: 0.0 }).unwrap();
+    h.app.op(|p, _, _, _| {
+        if let Some(a) = p.get_mut(&id) {
+            let t = a.transcription.get_or_insert_with(Default::default);
+            t.text = "ONE\nTWO\nSIX".into();
+            t.writing_mode = WritingMode::HorizontalTb;
+            t.direction = Direction::Ltr;
+        }
+    });
+    h.app.selection = vec![id.clone()];
+    let ctx = h.ctx.clone();
+    h.app.split_into(3, crate::app::SplitAxis::Auto, &ctx);
+    assert_eq!(h.app.selection.len(), 3);
+    let texts: Vec<String> = h.app.selection.iter().map(|i| h.page().get(i).unwrap().text().to_string()).collect();
+    assert_eq!(texts, ["ONE", "TWO", "SIX"]);
+    let tops: Vec<f64> = h.app.selection.iter().map(|i| h.page().get(i).unwrap().geometry.bounds().0[1]).collect();
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "rows from the top: {tops:?}");
+    // read one after the other
+    let orders: Vec<Option<u32>> = h.app.selection.iter().map(|i| h.page().get(i).unwrap().reading_order).collect();
+    if let (Some(a), Some(b), Some(c)) = (orders[0], orders[1], orders[2]) {
+        assert!(b == a + 1 && c == b + 1, "{orders:?}");
+    }
+    // taking the page out keeps its files aside
+    let n = h.app.pages().len();
+    let pid = h.app.cur_id().unwrap();
+    let root = h.app.store.as_ref().unwrap().root.clone();
+    h.app.remove_pages(std::slice::from_ref(&pid), &ctx);
+    assert_eq!(h.app.pages().len(), n - 1);
+    assert!(h.app.store.as_ref().unwrap().entry(&pid).is_none());
+    let kept = std::fs::read_dir(root.join(".labeldesk/removed")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(&pid));
+    assert!(kept, "its files are kept in .labeldesk/removed");
+}
+
+#[test]
+fn every_action_has_a_name_and_runs_without_a_selection() {
+    let mut h = H::new("actions");
+    let ctx = h.ctx.clone();
+    for id in crate::app::RUN_ACTIONS {
+        assert!(crate::app::ACTIONS.iter().any(|a| a.0 == *id), "{id} is listed in the shortcuts");
+        if matches!(*id, "delete_page" | "pre_annotate_todo" | "read_regions" | "second_reading" | "text_check" | "masks_selection") {
+            continue; // need models or open a dialog
+        }
+        h.app.run_action(id, &ctx);
+    }
+    // ids are unique
+    let mut ids: Vec<&str> = crate::app::ACTIONS.iter().map(|a| a.0).collect();
+    ids.sort();
+    let before = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), before);
+}
+
+#[test]
+fn the_pipeline_runs_steps_without_a_model() {
+    let mut h = H::new("pipe-actions");
+    // take the regions away: grouping nearby lines brings them back
+    let regions: Vec<String> = h.page().annotations.iter().filter(|a| a.level == Level::Region).map(|a| a.id.clone()).collect();
+    h.app.op(move |p, _, _, _| p.annotations.retain(|a| !regions.contains(&a.id)));
+    assert!(!h.page().annotations.iter().any(|a| a.level == Level::Region));
+    let pid = h.app.cur_id().unwrap();
+    let idx = h.app.page;
+    let n = h.app.run_pipe_action(idx, &pid, pipeline::PipeAction::GroupLines);
+    assert!(n > 0 && h.page().annotations.iter().any(|a| a.level == Level::Region), "regions made");
+    // a whole pipeline of steps without models runs page by page
+    h.app.settings.pipeline = pipeline::Steps { panels: None, balloons: None, regions: None, sfx: None, read: false, second: false, order: true, check: false, fit: false, model_lines: true, actions: vec![pipeline::StepAction { action: pipeline::PipeAction::OutlineRegions, at_end: true }] };
+    let ctx = h.ctx.clone();
+    h.app.pre_annotate(&[idx], &ctx);
+    for _ in 0..50 {
+        h.frame(vec![]);
+        if !h.app.pipeline.busy() {
+            break;
+        }
+    }
+    assert!(!h.app.pipeline.busy(), "{:?}", h.app.message);
+}
+
+#[test]
+fn concave_outlines_fill_only_inside() {
+    // testser page 014, panel 2: the region's stepped outline (with corners on straight sides)
+    let pts: Vec<Pos2> = [[719.86, 357.37], [741.25, 357.37], [741.25, 359.82], [763.37, 359.82], [763.37, 400.02], [741.25, 400.02], [741.25, 473.97], [719.86, 473.97]].iter().map(|p| egui::pos2(p[0] as f32 * 3.0, p[1] as f32 * 3.0)).collect();
+    let tris = super::canvas::triangulate(&pts);
+    let area = |a: Pos2, b: Pos2, c: Pos2| ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0;
+    let filled: f32 = tris.iter().map(|t| area(pts[t[0]], pts[t[1]], pts[t[2]])).sum();
+    let n = pts.len();
+    let poly: f32 = ((0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum::<f32>() / 2.0).abs();
+    assert!((filled - poly).abs() < poly * 0.001, "filled {filled} of {poly}");
+    // every triangle's centre lies inside the shape
+    let inside = |p: Pos2| {
+        let mut c = false;
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+                c = !c;
+            }
+        }
+        c
+    };
+    assert!(tris.iter().all(|t| inside(egui::pos2((pts[t[0]].x + pts[t[1]].x + pts[t[2]].x) / 3.0, (pts[t[0]].y + pts[t[1]].y + pts[t[2]].y) / 3.0))));
+    // with corners in the middle of straight sides
+    let mut more = pts.clone();
+    more.insert(1, egui::pos2((pts[0].x + pts[1].x) / 2.0, pts[0].y));
+    let t2 = super::canvas::triangulate(&more);
+    let f2: f32 = t2.iter().map(|t| area(more[t[0]], more[t[1]], more[t[2]])).sum();
+    assert!((f2 - poly).abs() < poly * 0.001);
+}
+
+#[test]
+fn every_region_gets_its_own_step_even_those_made_in_the_page_step() {
+    let mut h = H::new("regions-one-by-one");
+    h.app.settings.workflow = crate::assist::Workflow { passes: vec![Pass::Regions], skip_checked: false, ..Default::default() };
+    h.key(Key::F6, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    let items = h.app.review.as_ref().unwrap().session.items.clone();
+    assert_eq!(items.first().map(|i| (i.pass, i.annotation_id.is_none())), Some((Pass::Regions, true)), "the page step first");
+    // a region made during the page step
+    h.app.draw_level = Level::Region;
+    let id = h.app.new_annotation(Geometry::Box { x: 10.0, y: 10.0, w: 60.0, h: 60.0, rotation_deg: 0.0 }).unwrap();
+    h.app.new_annotation(Geometry::Box { x: 10.0, y: 100.0, w: 60.0, h: 60.0, rotation_deg: 0.0 }).unwrap();
+    let ctx = h.ctx.clone();
+    h.app.review_confirm(&ctx);
+    let regions = h.page().annotations.iter().filter(|a| a.level == Level::Region).count();
+    let steps: Vec<String> = h.app.review.as_ref().unwrap().session.items.iter().filter(|i| i.pass == Pass::Regions).filter_map(|i| i.annotation_id.clone()).collect();
+    assert_eq!(steps.len(), regions, "one step per region");
+    assert!(steps.contains(&id), "the new one too");
+    // leaving the first region's step keeps the others
+    h.app.review_confirm(&ctx);
+    let r = h.app.review.as_ref().unwrap();
+    let left = r.session.items.iter().skip(r.session.pos).filter(|i| i.pass == Pass::Regions && i.annotation_id.is_some()).count();
+    assert_eq!(left, regions - 1, "the other regions are still to come");
 }

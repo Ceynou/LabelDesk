@@ -158,36 +158,151 @@ impl App {
     fn setup_card(&mut self, ui: &mut Ui) {
         ui.heading("Your review");
         ui.label(RichText::new("Each page goes through the passes below, one after the other. The page is saved — and committed when the project uses Git — once its last pass is done.").color(MUTED).size(11.5));
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let mut wf = self.settings.workflow.clone();
-        for p in Pass::ALL {
-            let mut on = wf.passes.contains(&p);
-            let name = if p.optional() { format!("{} (optional)", p.name()) } else { p.name().to_string() };
-            if ui.checkbox(&mut on, RichText::new(name).strong()).on_hover_text(p.hint()).changed() {
-                if on {
-                    wf.passes.push(p);
-                } else {
-                    wf.passes.retain(|x| *x != p);
+        let mut cfg = self.cfg();
+        let before = cfg.quick.clone();
+        // saved setups: what is reviewed, how, in what order, and what must be answered
+        let nid = egui::Id::unique("review-setup-name");
+        let mut name: String = ui.data_mut(|d| d.get_temp(nid)).unwrap_or_else(|| wf.name.clone());
+        ui.horizontal_wrapped(|ui| {
+            let setups = list_review_setups();
+            egui::ComboBox::from_id_salt("review-setups").selected_text(if wf.name.is_empty() { "Saved setups…".to_string() } else { format!("Setup: {}", wf.name) }).show_ui(ui, |ui| {
+                if setups.is_empty() {
+                    ui.label(RichText::new("None saved yet").color(MUTED));
+                }
+                for (n, path) in &setups {
+                    if ui.button(n).clicked() {
+                        if let Some(s) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<ReviewSetup>(&b).ok()) {
+                            wf = s.workflow;
+                            wf.name = n.clone();
+                            wf.upgrade();
+                            cfg.quick = s.quick;
+                            name = n.clone();
+                        }
+                    }
+                }
+            });
+            ui.add(TextEdit::singleline(&mut name).hint_text("name").desired_width(110.0));
+            if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Save this setup")).on_hover_text("On this computer: the passes, their order, the options below and what each level is asked").clicked() {
+                wf.name = name.trim().to_string();
+                match save_review_setup(&wf.name, &ReviewSetup { workflow: wf.clone(), quick: cfg.quick.clone() }) {
+                    Ok(_) => self.message = Some((format!("Review setup “{}” saved", wf.name), ui.input(|i| i.time), false)),
+                    Err(e) => self.message = Some((format!("Could not save the setup: {e}"), f64::MAX, true)),
                 }
             }
-            if p == Pass::MissingBoxes && on {
-                for (v, text) in [(false, "right after the line boxes"), (true, "at the end (new boxes then get the passes they missed)")] {
+            if !setups.is_empty() {
+                ui.menu_button("Delete…", |ui| {
+                    for (n, path) in &setups {
+                        if ui.button(n).clicked() {
+                            let _ = std::fs::remove_file(path);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(nid, name));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Steps, in the order they run (↑ ↓ move them, ✕ takes one out)").strong());
+        let mut mv: Option<(Pass, i32)> = None;
+        let mut remove: Option<Pass> = None;
+        let mut add: Option<Pass> = None;
+        let on_list: Vec<Pass> = wf.order();
+        for (k, p) in on_list.iter().copied().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(k > 0, |ui| {
+                    if ui.small_button("↑").on_hover_text("Earlier").clicked() {
+                        mv = Some((p, -1));
+                    }
+                });
+                ui.add_enabled_ui(k + 1 < on_list.len(), |ui| {
+                    if ui.small_button("↓").on_hover_text("Later").clicked() {
+                        mv = Some((p, 1));
+                    }
+                });
+                ui.label(RichText::new(format!("{}. {}", k + 1, p.name())).strong()).on_hover_text(p.hint());
+                if ui.small_button("✕").on_hover_text("Take this step out").clicked() {
+                    remove = Some(p);
+                }
+                // item steps: which labels they visit
+                let items = !p.per_page() || p.box_level().is_some();
+                if items && p != Pass::ReadingOrder {
+                    let cur = wf.which.get(&p).copied().unwrap_or_default();
+                    let mut pick = cur;
+                    egui::ComboBox::from_id_salt(("which", p.name())).width(150.0).selected_text(cur.name()).show_ui(ui, |ui| {
+                        for w in assist::StepWhich::ALL {
+                            ui.selectable_value(&mut pick, w, w.name());
+                        }
+                    });
+                    if pick != cur {
+                        if pick == assist::StepWhich::All {
+                            wf.which.remove(&p);
+                        } else {
+                            wf.which.insert(p, pick);
+                        }
+                    }
+                }
+            });
+            if p == Pass::ReadingOrder {
+                for (v, text) in [(false, "right after each level's boxes"), (true, "all at the end of the page")] {
                     ui.horizontal(|ui| {
-                        ui.add_space(24.0);
-                        ui.radio_value(&mut wf.missing_at_end, v, text);
+                        ui.add_space(64.0);
+                        ui.radio_value(&mut wf.order_at_end, v, text);
                     });
                 }
             }
         }
+        let off: Vec<Pass> = wf.arranged().into_iter().filter(|p| !wf.passes.contains(p)).collect();
+        if !off.is_empty() {
+            ui.menu_button("+ Add a step", |ui| {
+                for p in &off {
+                    if ui.button(p.name()).on_hover_text(p.hint()).clicked() {
+                        add = Some(*p);
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if let Some(p) = remove {
+            wf.passes.retain(|x| *x != p);
+        }
+        if let Some(p) = add {
+            wf.passes.push(p);
+        }
+        // moving among the steps that run: swap with the nearest step on the list
+        if let Some((p, d)) = mv {
+            let k = on_list.iter().position(|x| *x == p).unwrap_or(0) as i32;
+            if let Some(&other) = on_list.get((k + d) as usize) {
+                let mut all = wf.arranged();
+                let (a, b) = (all.iter().position(|x| *x == p).unwrap(), all.iter().position(|x| *x == other).unwrap());
+                all.swap(a, b);
+                wf.custom_order = all;
+                wf.missing_at_end = false;
+            }
+        }
+        if !wf.custom_order.is_empty() && ui.small_button("Usual order").clicked() {
+            wf.custom_order.clear();
+        }
         ui.checkbox(&mut wf.skip_checked, "Leave out what is already checked");
         ui.checkbox(&mut wf.focus_level, "Show only the level being reviewed").on_hover_text("Reviewing lines shows only lines (and the line's own characters): no panels, balloons or regions. O shows the others: tap to toggle, hold to peek");
         ui.checkbox(&mut wf.least_sure_first, "Least sure transcriptions first").on_hover_text("On each page, lines the two readers read differently, the text check doubts, or the model was unsure of come first; the others follow in order of the model's confidence");
+        // what may hold up "Right & next" and approval (project-wide)
+        ui.label(RichText::new("Answers").strong());
+        let lang = if cfg.default_language.is_empty() { "none set".to_string() } else { format!("{} / {}", cfg.default_language, cfg.default_script) };
+        ui.checkbox(&mut cfg.quick.defaults_answer, format!("Default language and script ({lang}) count as answers")).on_hover_text("On: nobody presses Y for them; they flow from the project (or the page) down to every label and only what you change differs. Off: each top label's default is a suggestion that holds up approval until it is taken (Y) or changed");
+        ui.checkbox(&mut cfg.quick.confirm_inferred_individually, "Values passed down or guessed must be confirmed one by one").on_hover_text("Otherwise approving a label accepts them together");
+        ui.horizontal(|ui| {
+            ui.label("The reviewed box fills");
+            let mut pct = cfg.quick.zoom_fill * 100.0;
+            if ui.add(egui::Slider::new(&mut pct, 20.0..=95.0).suffix("% of the view").max_decimals(0)).changed() {
+                cfg.quick.zoom_fill = pct / 100.0;
+            }
+        });
         // what each level is asked (project-wide: it decides what approval needs)
-        let mut cfg = self.cfg();
-        let before = cfg.quick.clone();
         egui::CollapsingHeader::new("Advanced: what is asked, level by level").id_salt("review-advanced").show(ui, |ui| {
             ui.label(RichText::new("Untick what you don't want to review: a question asked for no level is never asked. “Must answer” keeps a label from being approved until it is answered. These settings belong to the project.").color(MUTED).size(11.0));
-            let levels = [Level::Container, Level::Region, Level::Line, Level::Word, Level::Char];
+            let levels = [Level::Panel, Level::Container, Level::Region, Level::Line, Level::Word, Level::Char];
             egui::Grid::new("review-fields").num_columns(levels.len() + 2).spacing([10.0, 4.0]).striped(true).show(ui, |ui| {
                 ui.label("");
                 for l in levels {
@@ -200,8 +315,7 @@ impl App {
                     let mut set = cfg.quick.field_levels.get(field).cloned().unwrap_or_else(|| assist::usual_levels(field));
                     let start = set.clone();
                     for l in levels {
-                        // text types also go on balloons; the other questions are about text
-                        let possible = l != Level::Container || field == "classes";
+                        let possible = assist::field_possible(field, l);
                         let mut on = set.contains(&l);
                         if ui.add_enabled(possible, egui::Checkbox::without_text(&mut on)).changed() {
                             if on {
@@ -377,7 +491,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let label = match pass {
                 Pass::Rest => "Approve & next  ⏎",
-                Pass::MissingBoxes => "Nothing missing  ⏎",
+                Pass::MissingBoxes | Pass::MissingRegions | Pass::MissingContainers | Pass::MissingPanels | Pass::MissingChars => "Nothing missing  ⏎",
+                Pass::LinesFromChars => "Make the lines  ⏎",
                 Pass::ReadingOrder => "Order is right  ⏎",
                 Pass::Masks => "Mask is right  ⏎",
                 Pass::CharBoxes => "Accept & next  ⏎",
@@ -412,6 +527,14 @@ impl App {
             ui.label(RichText::new(st.name()).color(rgb(st.color())));
             if a.review.needs_rereview {
                 ui.label(RichText::new("changed after approval").color(BAD));
+            }
+            // certain unless said otherwise: U flips the aspect this step checks
+            let (aspect, what) = self.review_pass().map(super::review_mode::confidence_aspect).unwrap_or(("transcription", "reading"));
+            let unsure = super::review_mode::is_unsure(a, aspect);
+            let key = self.settings.shortcut("review_uncertain");
+            let chip = if unsure { RichText::new(format!("not certain of the {what}")).color(WARN) } else { RichText::new(format!("certain of the {what}")).color(MUTED) };
+            if ui.add(egui::Label::new(chip.size(11.0)).sense(Sense::click())).on_hover_text(format!("{key} (or a click) switches between certain and not certain")).clicked() {
+                self.toggle_unsure();
             }
         });
         let issues: Vec<String> = self.issues.iter().filter(|i| i.annotation_id.as_deref() == Some(a.id.as_str())).map(|i| i.message.clone()).collect();
@@ -815,26 +938,8 @@ impl App {
             Pass::MissingBoxes => {
                 ui.label(RichText::new(format!("{} line box(es) on this page. Draw any line still missing.", count(Level::Line))).size(13.0));
                 self.tool_row(ui);
-                let (mut later, mut none) = (false, false);
-                ui.horizontal_wrapped(|ui| {
-                    if self.review.as_ref().is_some_and(|r| !r.session.workflow.missing_at_end) {
-                        later = ui.button("Later: at the end of this page").on_hover_text("The new boxes then go through the passes they missed").clicked();
-                    }
-                    none = ui.button("This page has no text").clicked();
-                });
-                if later {
-                    self.settings.workflow.missing_at_end = true;
-                    self.settings.save();
-                    if let Some(r) = &mut self.review {
-                        r.session.workflow.missing_at_end = true;
-                        let pos = r.session.pos;
-                        let it = r.session.items.remove(pos);
-                        let at = r.session.items.iter().position(|i| i.pass == Pass::ReadingOrder).unwrap_or(r.session.items.len());
-                        r.session.items.insert(at, it);
-                    }
-                    let pos = self.review.as_ref().map(|r| r.session.pos).unwrap_or(0);
-                    self.review_goto(pos);
-                } else if none {
+                let none = ui.button("This page has no text").clicked();
+                if none {
                     self.mark_inspected(true, true);
                     self.review_next(true);
                 }
@@ -878,6 +983,23 @@ impl App {
                 ui.label(RichText::new(format!("{} character box(es) on this page. Draw any still missing; each goes into the line it lies in.", count(Level::Char))).size(13.0));
                 self.tool_row(ui);
             }
+            Pass::LinesFromChars => {
+                let free = page.annotations.iter().filter(|c| c.level == Level::Char && c.parent.as_deref().and_then(|p| page.get(p)).is_some_and(|p| p.level == Level::Region)).count();
+                let remade = page.annotations.iter().filter(|l| l.level == Level::Line && l.review.state < ReviewState::HumanReviewed && l.parent.as_deref().and_then(|p| page.get(p)).is_some_and(|p| p.level == Level::Region) && page.annotations.iter().any(|c| c.level == Level::Char && c.parent.as_deref() == Some(l.id.as_str()))).count();
+                ui.label(RichText::new(format!("Enter makes the lines of each text region from its character boxes: columns for vertical writing, rows for horizontal, each with its characters' text in order. {remade} line(s) nobody approved (the model's) are replaced; {free} character box(es) in no line are taken in. Lines a person approved stay.")).size(13.0));
+            }
+            Pass::MissingRegions | Pass::MissingContainers | Pass::MissingPanels => {
+                let l = pass.draw_level().unwrap_or(Level::Container);
+                ui.label(RichText::new(format!("{} {}(s) on this page. Draw any still missing; what it holds goes into it.", count(l), l.name().to_lowercase())).size(13.0));
+                self.tool_row(ui);
+                if pass == Pass::MissingRegions {
+                    let n = self.region_suggestions().len();
+                    if n > 0 && ui.button(format!("Create the {n} suggested region(s) around nearby lines")).clicked() {
+                        self.selection.clear();
+                        self.make_regions(ctx);
+                    }
+                }
+            }
             Pass::Containers | Pass::Panels => {
                 let l = pass.draw_level().unwrap_or(Level::Container);
                 ui.label(RichText::new(format!("{} {}(s) on this page. Draw missing ones; select labels and press Ctrl+G to group them into one.", count(l), l.name().to_lowercase())).size(13.0));
@@ -886,7 +1008,7 @@ impl App {
             Pass::ReadingOrder => {
                 self.order_card(ui, None);
                 let cfg = self.cfg();
-                let free = page.annotations.iter().filter(|a| a.level != Level::Char && assist::is_unordered(a, &cfg)).count();
+                let free = page.annotations.iter().filter(|a| a.level != Level::Char && assist::read_outside(&page, a, &cfg)).count();
                 if free > 0 {
                     ui.label(RichText::new(format!("{free} label(s) of this page are read outside the order (types chosen in Project settings → reading order: by default in-world text, sound effects, titles & publishing, furigana).")).color(MUTED).size(10.5));
                 }
@@ -1014,8 +1136,9 @@ impl App {
         }
         if restart {
             self.set_tool(Tool::Order);
-            self.order_parent = None;
+            self.order_parent = Some(parent_id.clone());
             self.order_next = 1;
+            self.order_clicked.clear();
         }
     }
 
@@ -1162,4 +1285,33 @@ impl App {
             ui.label(RichText::new(e).color(WARN).size(11.0));
         }
     }
+}
+
+/// A saved review setup: the passes, their order and options, and what each level is asked.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReviewSetup {
+    pub workflow: assist::Workflow,
+    pub quick: QuickReviewPolicy,
+}
+
+fn setups_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(home.join("labeldesk").join("review-setups"))
+}
+
+/// Saved review setups on this computer: (name, file).
+pub fn list_review_setups() -> Vec<(String, std::path::PathBuf)> {
+    let Some(dir) = setups_dir() else { return Vec::new() };
+    let mut v: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).map(|p| (p.file_stem().unwrap_or_default().to_string_lossy().to_string(), p)).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+pub fn save_review_setup(name: &str, s: &ReviewSetup) -> Result<std::path::PathBuf, String> {
+    let dir = setups_dir().ok_or("no configuration folder")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+    let path = dir.join(format!("{}.json", safe.trim()));
+    crate::util::atomic_write(&path, to_json(s).as_bytes()).map_err(|e| e.to_string())?;
+    Ok(path)
 }

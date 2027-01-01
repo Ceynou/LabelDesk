@@ -231,7 +231,7 @@ fn real_models_read_the_sample_page() {
     assert!(texts.iter().any(|t| t == "いらっしゃいませ"), "{texts:?}");
     // the whole job path: blocks, then lines and characters
     let mut cache = ai::ZooCache::default();
-    let job = |kind| ai::Job { page_id: e.id.clone(), image_path: s.image_path(&e), image_sha256: e.sha256.clone(), kind, pinned: None, user: "tester".into(), zoo: o.clone(), reader: Reader::PpOcr };
+    let job = |kind| ai::Job { page_id: e.id.clone(), image_path: s.image_path(&e), image_sha256: e.sha256.clone(), kind, pinned: None, user: "tester".into(), zoo: o.clone(), reader: Reader::PpOcr, levels: Default::default() };
     let (r, _) = ai::run_zoo(&mut cache, &job(JobKind::Blocks), &|_, _| {}).unwrap();
     let mut pg = s.pages[0].clone();
     pg.annotations.clear();
@@ -321,7 +321,7 @@ fn real_text_check_on_the_sample_page() {
     // the second line misread with a look-alike
     let groups = vec![vec![(l1.id.clone(), "どうして".to_string(), q(&l1)), (l2.id.clone(), "ここに？".to_string(), q(&l2))], vec![(l3.id.clone(), "いらっしゃいまぜ".to_string(), q(&l3))]];
     let e = s.entry(&page.page_id).unwrap().clone();
-    let job = crate::ai::Job { page_id: page.page_id.clone(), image_path: s.image_path(&e), image_sha256: e.sha256.clone(), kind: crate::ai::JobKind::TextCheck { groups }, pinned: None, user: "tester".into(), zoo: o.clone(), reader: crate::schema::Reader::Charspot };
+    let job = crate::ai::Job { page_id: page.page_id.clone(), image_path: s.image_path(&e), image_sha256: e.sha256.clone(), kind: crate::ai::JobKind::TextCheck { groups }, pinned: None, user: "tester".into(), zoo: o.clone(), reader: crate::schema::Reader::Charspot, levels: Default::default() };
     let mut cache = crate::ai::ZooCache::default();
     let (run, _) = crate::ai::run_zoo(&mut cache, &job, &|_, _| {}).unwrap();
     assert_eq!(run.predictions.len(), 3);

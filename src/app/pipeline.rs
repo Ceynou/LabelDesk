@@ -90,11 +90,60 @@ pub struct Steps {
     /// Line and character boxes the models propose are fitted to their ink as they arrive.
     #[serde(default = "yes")]
     pub fit: bool,
+    /// charspot's own lines are kept (off: only its character boxes, in their text regions;
+    /// lines come later from the reviewed characters).
+    #[serde(default = "yes")]
+    pub model_lines: bool,
+    /// Steps without a model, in the order they run: right after the reading, or at the end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<StepAction>,
+}
+
+/// A pipeline step that needs no model: the same as the menu action, on each page.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeAction {
+    GroupLines,
+    FitBoxes,
+    FindRuby,
+    ProposeChars,
+    Straighten,
+    QuadsToBoxes,
+    OutlineRegions,
+    OutlineLines,
+    LinesFromChars,
+}
+
+impl PipeAction {
+    pub const ALL: [PipeAction; 9] = [PipeAction::LinesFromChars, PipeAction::GroupLines, PipeAction::FitBoxes, PipeAction::FindRuby, PipeAction::ProposeChars, PipeAction::Straighten, PipeAction::QuadsToBoxes, PipeAction::OutlineRegions, PipeAction::OutlineLines];
+    pub fn name(self) -> &'static str {
+        match self {
+            PipeAction::GroupLines => "Group nearby lines into text regions",
+            PipeAction::FitBoxes => "Fit every line and character box to the ink",
+            PipeAction::FindRuby => "Find ruby (furigana) beside the lines",
+            PipeAction::ProposeChars => "Propose character boxes for lines that have none",
+            PipeAction::Straighten => "Straighten nearly level boxes",
+            PipeAction::QuadsToBoxes => "Turn rectangular quadrilaterals into boxes",
+            PipeAction::OutlineRegions => "Outline text regions with a polygon (lines of different lengths)",
+            PipeAction::OutlineLines => "Outline lines with a polygon (characters of different sizes)",
+            PipeAction::LinesFromChars => "Make lines from the character boxes of each text region",
+        }
+    }
+}
+
+/// An enabled step without a model and when it runs.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StepAction {
+    pub action: PipeAction,
+    /// At the end of the page (after the reading order and the text check) instead of right
+    /// after the reading.
+    #[serde(default)]
+    pub at_end: bool,
 }
 
 impl Default for Steps {
     fn default() -> Self {
-        Steps { panels: hayai(), balloons: hayai(), regions: hayai(), sfx: hayai(), read: true, second: true, order: true, check: false, fit: true }
+        Steps { panels: hayai(), balloons: hayai(), regions: hayai(), sfx: hayai(), read: true, second: true, order: true, check: false, fit: true, model_lines: true, actions: Vec::new() }
     }
 }
 
@@ -132,9 +181,13 @@ pub enum Stage {
     Layout2,
     Regions,
     Read,
+    /// The steps without a model chosen to run right after the reading.
+    Actions,
     Second,
     Order,
     Check,
+    /// The steps without a model chosen to run at the end.
+    Finish,
 }
 
 impl Stage {
@@ -143,10 +196,12 @@ impl Stage {
             Stage::Layout => Some(Stage::Layout2),
             Stage::Layout2 => Some(Stage::Regions),
             Stage::Regions => Some(Stage::Read),
-            Stage::Read => Some(Stage::Second),
+            Stage::Read => Some(Stage::Actions),
+            Stage::Actions => Some(Stage::Second),
             Stage::Second => Some(Stage::Order),
             Stage::Order => Some(Stage::Check),
-            Stage::Check => None,
+            Stage::Check => Some(Stage::Finish),
+            Stage::Finish => None,
         }
     }
     pub fn name(self) -> &'static str {
@@ -157,6 +212,7 @@ impl Stage {
             Stage::Second => "second reading",
             Stage::Order => "reading order",
             Stage::Check => "text check",
+            Stage::Actions | Stage::Finish => "steps without a model",
         }
     }
 }
@@ -261,7 +317,7 @@ impl App {
             return;
         }
         let plan = self.pipeline_plan();
-        if !plan.anything() {
+        if !plan.anything() && self.settings.pipeline.actions.is_empty() {
             self.error("No step of the pipeline can run: choose its models in AI → Pipeline…, and download what is missing in AI → Models….");
             self.pipeline.open = true;
             return;
@@ -328,20 +384,8 @@ impl App {
             .filter(|a| all || a.provenance.ai.as_ref().is_some_and(|x| by.is_none_or(|b| x.model == b)))
             .filter(|a| crate::assist::second_reading(page, a).is_none())
             .map(|a| {
-                let (quad, size) = match (&a.rectification, a.geometry.corners()) {
-                    (Some(r), _) => (r.source, r.target_size),
-                    (_, Some(q)) => (q, {
-                        let (w, h) = geom::proposed_size(&q);
-                        [w, h]
-                    }),
-                    _ => {
-                        let (lo, hi) = a.geometry.bounds();
-                        let q = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
-                        let (w, h) = geom::proposed_size(&q);
-                        (q, [w, h])
-                    }
-                };
-                (a.id.clone(), quad, size, true)
+                let (quad, size, flatten) = crate::assist::reading_quad(a);
+                (a.id.clone(), quad, size, flatten)
             })
             .collect()
     }
@@ -545,10 +589,7 @@ impl App {
                     .annotations
                     .iter()
                     .filter(|a| a.level == Level::Region && !page.annotations.iter().any(|l| matches!(l.level, Level::Line | Level::Word) && l.parent.as_deref() == Some(a.id.as_str())))
-                    .map(|a| {
-                        let (lo, hi) = a.geometry.bounds();
-                        (a.id.clone(), [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]])
-                    })
+                    .map(|a| (a.id.clone(), crate::assist::reading_quad(a).0))
                     .collect();
                 match plan.reader {
                     Some(Reader::Charspot) if !blocks.is_empty() => {
@@ -585,6 +626,13 @@ impl App {
                 self.op_on(idx, |p, cfg, _, _| crate::assist::apply_order(p, cfg, dir));
                 false
             }
+            Stage::Actions | Stage::Finish => {
+                let at_end = stage == Stage::Finish;
+                for a in steps.actions.iter().filter(|a| a.at_end == at_end) {
+                    self.run_pipe_action(idx, pid, a.action);
+                }
+                false
+            }
             Stage::Check if steps.check && plan.check => {
                 let groups = self.text_check_groups(idx, true);
                 if groups.is_empty() {
@@ -601,7 +649,7 @@ impl App {
     pub fn pipeline_menu(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let has = self.cur().is_some();
         let plan = self.pipeline_plan();
-        let ready = plan.anything();
+        let ready = plan.anything() || !self.settings.pipeline.actions.is_empty();
         if ui.add_enabled(has && ready, egui::Button::new(format!("Pre-annotate this page   {}", self.settings.shortcut("ai_page")))).on_hover_text("Runs the pipeline's steps in order on this page (AI → Pipeline… chooses them)").clicked() {
             let p = self.page;
             self.pre_annotate(&[p], ctx);
@@ -646,6 +694,9 @@ impl App {
         }
         if plan.check {
             v.push("text check".into());
+        }
+        for a in &self.settings.pipeline.actions {
+            v.push(a.action.name().split_whitespace().take(3).collect::<Vec<_>>().join(" ").to_lowercase());
         }
         if v.is_empty() { "Nothing to run: choose steps in Pipeline…".into() } else { v.join(" → ") }
     }
@@ -704,6 +755,10 @@ impl App {
                     ui.label("");
                 }
                 ui.end_row();
+                ui.label("    Its lines");
+                ui.checkbox(&mut s.model_lines, "keep the lines charspot makes").on_hover_text("Off: only its character boxes are kept, in their text regions; make the lines from them once they are reviewed (Review step “Lines from the character boxes”, or right-click a region)");
+                ui.label("");
+                ui.end_row();
                 ui.label("    Fit the boxes to the ink");
                 ui.checkbox(&mut s.fit, "as they arrive").on_hover_text("Line and character boxes from the models grow over clipped strokes or shrink to them");
                 ui.label("");
@@ -729,6 +784,56 @@ impl App {
                 }
                 ui.end_row();
             });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Steps without a model").strong());
+            ui.label(RichText::new("The same as the menu actions, on each page; tick those to run, choose when, and arrange them (they run top to bottom).").color(MUTED).size(11.0));
+            // the enabled ones in their order, then the others
+            let mut list: Vec<(PipeAction, Option<bool>)> = s.actions.iter().map(|a| (a.action, Some(a.at_end))).collect();
+            for a in PipeAction::ALL {
+                if !list.iter().any(|x| x.0 == a) {
+                    list.push((a, None));
+                }
+            }
+            let mut changed = false;
+            let mut mv: Option<(usize, i32)> = None;
+            egui::Grid::new("pipeline-actions").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
+                for (k, (a, when)) in list.iter_mut().enumerate() {
+                    let mut on = when.is_some();
+                    if ui.checkbox(&mut on, a.name()).changed() {
+                        *when = if on { Some(false) } else { None };
+                        changed = true;
+                    }
+                    if let Some(at_end) = when {
+                        ui.horizontal(|ui| {
+                            changed |= ui.selectable_value(at_end, false, "after the reading").changed();
+                            changed |= ui.selectable_value(at_end, true, "at the end").changed();
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button("↑").on_hover_text("Earlier").clicked() {
+                                mv = Some((k, -1));
+                            }
+                            if ui.small_button("↓").on_hover_text("Later").clicked() {
+                                mv = Some((k, 1));
+                            }
+                        });
+                    } else {
+                        ui.label("");
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some((k, d)) = mv {
+                let j = k as i32 + d;
+                let enabled = list.iter().filter(|x| x.1.is_some()).count() as i32;
+                if j >= 0 && j < enabled {
+                    list.swap(k, j as usize);
+                    changed = true;
+                }
+            }
+            if changed {
+                s.actions = list.iter().filter_map(|(a, w)| w.map(|at_end| StepAction { action: *a, at_end })).collect();
+            }
             ui.add_space(4.0);
             ui.label(RichText::new(format!("Runs: {}", self.pipeline_summary(&plan))).size(11.5));
             ui.horizontal(|ui| {
@@ -748,6 +853,72 @@ impl App {
             self.settings.pipeline = s;
             self.settings.save();
         }
+    }
+
+    /// Run a step without a model on a page (one undo step for that page). Returns how many
+    /// labels it changed or added.
+    pub fn run_pipe_action(&mut self, idx: usize, pid: &str, a: PipeAction) -> usize {
+        let img = match a {
+            PipeAction::FitBoxes | PipeAction::FindRuby => self.page_image(pid),
+            _ => None,
+        };
+        let max_deg = self.cfg().quick.straighten_max_deg;
+        self.op_on(idx, move |p, cfg, user, now| match a {
+            PipeAction::LinesFromChars => crate::assist::lines_from_chars(p, None, cfg, user, now),
+            PipeAction::GroupLines => {
+                let sugg = crate::assist::suggest_regions(p);
+                sugg.iter().map(|s| crate::assist::make_region(p, s, user, now)).count()
+            }
+            PipeAction::FitBoxes => {
+                let Some(img) = img else { return 0 };
+                let ids: Vec<String> = p.annotations.iter().filter(|a| matches!(a.level, Level::Line | Level::Word | Level::Char) && a.review.gold.is_none() && !a.review.approvals.iter().any(|x| x.invalidated.is_none())).map(|a| a.id.clone()).collect();
+                crate::assist::fit_labels(p, &img, &ids)
+            }
+            PipeAction::FindRuby => {
+                let Some(img) = img else { return 0 };
+                let regions = crate::ruby::candidate_regions(p);
+                let found: Vec<(String, Vec<crate::ruby::RubyBox>)> = regions.iter().map(|r| (r.clone(), crate::ruby::find(p, r, &img))).collect();
+                found.iter().map(|(r, boxes)| crate::ruby::add(p, r, boxes, user, now)).sum()
+            }
+            PipeAction::ProposeChars => {
+                let ids: Vec<String> = p.annotations.iter().filter(|a| matches!(a.level, Level::Line | Level::Word) && !a.text().trim().is_empty() && !p.annotations.iter().any(|c| c.level == Level::Char && c.parent.as_deref() == Some(a.id.as_str()))).map(|a| a.id.clone()).collect();
+                ids.iter().map(|id| crate::assist::regenerate_chars_split(p, id, cfg, user, now, None).0).sum()
+            }
+            PipeAction::Straighten => {
+                let mut n = 0;
+                for x in p.annotations.iter_mut() {
+                    if let Some(g) = crate::assist::straighten(&x.geometry, max_deg) {
+                        x.geometry = g;
+                        n += 1;
+                    }
+                }
+                n
+            }
+            PipeAction::QuadsToBoxes => {
+                let mut n = 0;
+                for x in p.annotations.iter_mut() {
+                    if let Some(g) = crate::assist::quad_to_box(&x.geometry) {
+                        x.geometry = g;
+                        n += 1;
+                    }
+                }
+                n
+            }
+            PipeAction::OutlineRegions | PipeAction::OutlineLines => {
+                let level = if a == PipeAction::OutlineRegions { Level::Region } else { Level::Line };
+                let snapshot = p.clone();
+                let mut n = 0;
+                for x in p.annotations.iter_mut().filter(|x| x.level == level && !matches!(x.geometry, Geometry::Polygon { .. })) {
+                    let g = if level == Level::Region { crate::assist::outline_lines(&snapshot, x, 3.0) } else { crate::assist::outline_chars(&snapshot, x, 1.0) };
+                    if let Some(g) = g {
+                        x.geometry = g;
+                        n += 1;
+                    }
+                }
+                n
+            }
+        })
+        .unwrap_or(0)
     }
 
     /// Progress of pre-annotation, for the top bar.

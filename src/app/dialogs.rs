@@ -28,6 +28,35 @@ impl App {
         self.find_dialog(ctx);
         self.sheet_window(ctx);
         self.pipeline_window(ctx);
+        self.remove_pages_dialog(ctx);
+    }
+
+    fn remove_pages_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialogs.remove_pages.is_empty() {
+            return;
+        }
+        let ids = self.dialogs.remove_pages.clone();
+        let names: Vec<String> = ids.iter().filter_map(|id| self.store.as_ref().and_then(|s| s.entry(id)).map(|e| e.image.clone())).collect();
+        let (mut go, mut cancel) = (false, false);
+        egui::Window::new("Delete from the project").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(RichText::new(if ids.len() == 1 { format!("Take {} out of this project?", names.first().cloned().unwrap_or_default()) } else { format!("Take these {} pages out of this project?", ids.len()) }).strong());
+            for n in names.iter().take(8) {
+                ui.label(RichText::new(n).color(MUTED).size(11.5));
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Its labels go with it. Nothing is destroyed: the annotation file, its masks and the picture (when it was copied into the project) move to .labeldesk/removed in the project folder. This can't be undone from the app.").color(MUTED).size(11.5));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                go = ui.add(egui::Button::new(RichText::new("Delete from the project").color(Color32::WHITE)).fill(BAD)).clicked();
+                cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+            });
+        });
+        if go {
+            self.dialogs.remove_pages.clear();
+            self.remove_pages(&ids, ctx);
+        } else if cancel {
+            self.dialogs.remove_pages.clear();
+        }
     }
 
     fn new_project_dialog(&mut self, ctx: &egui::Context) {
@@ -80,8 +109,67 @@ impl App {
         let Some(mut cfg) = self.dialogs.settings.clone() else { return };
         let mut open = true;
         let mut save = false;
-        egui::Window::new("Project settings").open(&mut open).default_width(560.0).default_height(620.0).vscroll(true).show(ctx, |ui| {
-            ui.heading("Annotation levels");
+        let mut preset_load: Option<ProjectConfig> = None;
+        egui::Window::new("Project settings").open(&mut open).default_width(600.0).default_height(680.0).vscroll(true).show(ctx, |ui| {
+            // search, jump to a section, presets
+            let (qid, jid, nid) = (egui::Id::unique("settings-q"), egui::Id::unique("settings-jump"), egui::Id::unique("settings-preset-name"));
+            let mut q: String = ui.data_mut(|d| d.get_temp(qid).unwrap_or_default());
+            let mut jump: Option<String> = ui.data_mut(|d| d.get_temp(jid).unwrap_or_default());
+            let mut pname: String = ui.data_mut(|d| d.get_temp(nid).unwrap_or_default());
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut q).hint_text("Search the settings (e.g. language, zoom, wand, order)").desired_width(ui.available_width() - 120.0));
+                if ui.add(egui::Button::new(RichText::new("Save settings").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                    save = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Go to").color(MUTED).size(11.0));
+                for t in SETTING_SECTIONS.iter().map(|x| x.0) {
+                    if ui.small_button(t).clicked() {
+                        jump = Some(t.to_string());
+                        q.clear();
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Presets").color(MUTED).size(11.0));
+                let presets = list_presets();
+                egui::ComboBox::from_id_salt("preset-load").selected_text("Use a preset…").show_ui(ui, |ui| {
+                    if presets.is_empty() {
+                        ui.label(RichText::new("No preset saved yet").color(MUTED));
+                    }
+                    for (name, path) in &presets {
+                        if ui.button(name).on_hover_text("Replaces these settings (not yet saved: Save settings keeps them)").clicked() {
+                            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<ProjectConfig>(&b).map_err(|e| e.to_string())) {
+                                Ok(c) => preset_load = Some(c),
+                                Err(e) => self.message = Some((format!("Could not read the preset: {e}"), f64::MAX, true)),
+                            }
+                        }
+                    }
+                });
+                ui.add(TextEdit::singleline(&mut pname).hint_text("preset name").desired_width(120.0));
+                if ui.add_enabled(!pname.trim().is_empty(), egui::Button::new("Save as preset")).on_hover_text("Saved on this computer, for any project").clicked() {
+                    match save_preset(pname.trim(), &cfg) {
+                        Ok(path) => self.message = Some((format!("Preset saved: {}", path.display()), ui.input(|i| i.time), false)),
+                        Err(e) => self.message = Some((format!("Could not save the preset: {e}"), f64::MAX, true)),
+                    }
+                }
+                if !presets.is_empty() {
+                    ui.menu_button("Delete…", |ui| {
+                        for (name, path) in &presets {
+                            if ui.button(name).clicked() {
+                                let _ = std::fs::remove_file(path);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+            ui.data_mut(|d| {
+                d.insert_temp(qid, q.clone());
+                d.insert_temp(nid, pname.clone());
+            });
+            if sec(ui, &q, &mut jump, "Annotation levels") {
             egui::Grid::new("levels").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                 for l in Level::ALL {
                     ui.label(l.name());
@@ -119,8 +207,8 @@ impl App {
                 cfg.level_overrides.push(LevelOverride { class: "diegetic".into(), level: Level::Char, requirement: Requirement::Required });
             }
 
-            ui.separator();
-            ui.heading("Review policy");
+            }
+            if sec(ui, &q, &mut jump, "Review policy") {
             let p = &mut cfg.review;
             ui.horizontal(|ui| {
                 ui.label("Reviewers needed");
@@ -164,8 +252,8 @@ impl App {
             });
             ui.label(RichText::new(format!("Policy version {}. Saving changes makes a new version; earlier approvals keep the version they were given under.", p.version)).color(MUTED).size(11.0));
 
-            ui.separator();
-            ui.heading("Text classes and defaults");
+            }
+            if sec(ui, &q, &mut jump, "Text types and defaults") {
             let mut drop = None;
             for (i, c) in cfg.text_classes.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
@@ -230,8 +318,8 @@ impl App {
                 ui.end_row();
             });
 
-            ui.separator();
-            ui.heading("Project fields");
+            }
+            if sec(ui, &q, &mut jump, "Project fields") {
             ui.label(RichText::new("Extra fields saved under a namespace, e.g. studio:speaker.").color(MUTED).size(11.5));
             let mut drop = None;
             for (i, f) in cfg.custom_fields.iter_mut().enumerate() {
@@ -262,10 +350,28 @@ impl App {
                 cfg.custom_fields.push(FieldDef { key: "project:field".into(), label: "Field".into(), kind: FieldKind::Text, choices: vec![], required: false, default: None, min: None, max: None, levels: vec![] });
             }
 
-            ui.separator();
-            App::reading_settings(ui, &mut cfg);
-            ui.separator();
-            ui.heading("AI");
+            }
+            if sec(ui, &q, &mut jump, "Reading order") {
+                App::reading_settings(ui, &mut cfg);
+            }
+            if sec(ui, &q, &mut jump, "Quick review") {
+                App::quick_settings(ui, &mut cfg);
+            }
+            if sec(ui, &q, &mut jump, "Picture levels") {
+                self.levels_settings(ui, &mut cfg);
+            }
+            if sec(ui, &q, &mut jump, "Tools") {
+                ui.horizontal(|ui| {
+                    ui.label("Magic wand: inside is at least this light");
+                    ui.add(egui::Slider::new(&mut cfg.tools.wand_light, 40..=250));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Close gaps in the balloon line up to");
+                    ui.add(egui::DragValue::new(&mut cfg.tools.wand_gap).range(0..=12).suffix(" px"));
+                });
+                ui.checkbox(&mut cfg.tools.wand_include_line, "The polygon takes in the balloon's line (otherwise only its inside)");
+            }
+            if sec(ui, &q, &mut jump, "AI") {
             ui.checkbox(&mut cfg.model.enabled, "Use AI pre-annotation in this project");
             ui.checkbox(&mut cfg.model.auto_run_on_import, "Pre-annotate imported pages automatically").on_hover_text("Runs the pipeline (AI → Pipeline…) on each new page");
             ui.label(RichText::new("Which models run, and their settings, are chosen per computer in AI → Pipeline… and AI → Models….").color(MUTED).size(11.0));
@@ -305,8 +411,8 @@ impl App {
             });
             });
 
-            ui.separator();
-            ui.heading("Validation");
+            }
+            if sec(ui, &q, &mut jump, "Validation") {
             egui::Grid::new("val").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
                 for (rule, _, desc) in validate::RULES {
                     ui.label(RichText::new(desc).size(11.5));
@@ -324,8 +430,8 @@ impl App {
                     ui.end_row();
                 }
             });
-            ui.separator();
-            ui.heading("Exports");
+            }
+            if sec(ui, &q, &mut jump, "Exports") {
             ui.checkbox(&mut cfg.export.exclude_restricted, "Leave restricted pages out of releases");
             ui.horizontal(|ui| {
                 ui.label("Split train / validation / test");
@@ -337,11 +443,23 @@ impl App {
                 ui.label("Split seed");
                 ui.add(TextEdit::singleline(&mut cfg.export.split_seed).desired_width(120.0));
             });
+            }
+            if sec(ui, &q, &mut jump, "This computer") {
+                self.computer_settings(ui);
+            }
+            ui.data_mut(|d| d.insert_temp(jid, jump));
             ui.add_space(8.0);
             if ui.add(egui::Button::new(RichText::new("Save settings").color(Color32::WHITE)).fill(ACCENT)).clicked() {
                 save = true;
             }
         });
+        if let Some(mut c) = preset_load {
+            // what belongs to this project stays: the pinned second reader and the review policy's version
+            c.model.pinned = cfg.model.pinned.clone();
+            c.review.version = cfg.review.version;
+            cfg = c;
+            self.flash("Preset loaded: Save settings keeps it", ctx);
+        }
         if save {
             if let Some(s) = self.store.as_mut() {
                 if cfg.review != s.manifest.config.review {
@@ -365,6 +483,115 @@ impl App {
             return;
         }
         self.dialogs.settings = if open { Some(cfg) } else { None };
+    }
+
+    /// Picture levels: what the models see, with a before/after preview of the current page.
+    fn levels_settings(&mut self, ui: &mut Ui, cfg: &mut ProjectConfig) {
+        let l = &mut cfg.picture;
+        ui.label(RichText::new("Applied to each picture before any model reads it (and to the magic wand); the pictures themselves never change. Useful for grey or yellowed scans.").color(MUTED).size(11.0));
+        ui.checkbox(&mut l.enabled, "Apply levels before the models");
+        ui.add_enabled_ui(l.enabled, |ui| {
+            ui.checkbox(&mut l.gray, "Grey (no colours)");
+            ui.horizontal(|ui| {
+                ui.label("Black point");
+                ui.add(egui::Slider::new(&mut l.black, 0..=200));
+            });
+            ui.horizontal(|ui| {
+                ui.label("White point");
+                ui.add(egui::Slider::new(&mut l.white, 55..=255));
+            });
+            if l.white <= l.black {
+                l.white = l.black.saturating_add(1);
+            }
+            ui.horizontal(|ui| {
+                ui.label("Midtones");
+                ui.add(egui::Slider::new(&mut l.gamma, 0.3..=3.0).max_decimals(2));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Pure black and white below");
+                ui.add(egui::Slider::new(&mut l.threshold, 0..=254));
+                ui.label(RichText::new("(0: off)").color(MUTED).size(11.0));
+            });
+            if ui.small_button("Back to the defaults").clicked() {
+                *l = PictureLevels { enabled: true, ..Default::default() };
+            }
+        });
+        // before / after on a strip of the current page
+        let levels = cfg.picture;
+        if let Some(pid) = self.cur_id() {
+            if let Some(img) = self.page_image(&pid) {
+                let w = 360u32.min(img.width());
+                let h = (w as f32 * img.height() as f32 / img.width() as f32) as u32;
+                let small = image::imageops::thumbnail(img.as_ref(), w, h.max(1));
+                let mut after = small.clone();
+                let mut on = levels;
+                on.enabled = true;
+                on.apply(&mut after);
+                let key = format!("{pid}-{:?}", levels);
+                let tid = egui::Id::unique("levels-preview");
+                let have: Option<(String, egui::TextureHandle, egui::TextureHandle)> = ui.data_mut(|d| d.get_temp(tid));
+                let (b, a) = match have.filter(|x| x.0 == key) {
+                    Some((_, b, a)) => (b, a),
+                    None => {
+                        let ci = |im: &image::RgbaImage| egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw());
+                        let b = ui.ctx().load_texture("levels-before", ci(&small), TextureOptions::LINEAR);
+                        let a = ui.ctx().load_texture("levels-after", ci(&after), TextureOptions::LINEAR);
+                        ui.data_mut(|d| d.insert_temp(tid, (key, b.clone(), a.clone())));
+                        (b, a)
+                    }
+                };
+                let size = vec2(ui.available_width().min(560.0) / 2.0 - 6.0, 0.0);
+                let size = vec2(size.x, size.x * h as f32 / w as f32).min(vec2(size.x, 300.0));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("As it is").color(MUTED).size(11.0));
+                        ui.image((b.id(), size));
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("As the models see it").color(MUTED).size(11.0));
+                        ui.image((a.id(), size));
+                    });
+                });
+            }
+        }
+        let key = self.settings.shortcut("levels_view");
+        ui.label(RichText::new(format!("On the page: right-click → Show the picture as the models see it ({key})")).color(MUTED).size(11.0));
+    }
+
+    /// Settings of this computer (not of the project): saved at once.
+    fn computer_settings(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("These belong to this computer, not to the project, and are saved at once.").color(MUTED).size(11.0));
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Your name in the project");
+            changed |= ui.add(TextEdit::singleline(&mut self.settings.user).desired_width(140.0)).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Save automatically every");
+            changed |= ui.add(egui::DragValue::new(&mut self.settings.autosave_secs).range(5..=600).suffix(" s")).changed();
+        });
+        changed |= ui.checkbox(&mut self.settings.review_fullscreen, "Review Mode switches to full screen").changed();
+        changed |= ui.checkbox(&mut self.settings.text_beside, "Show each line's text beside it on the page").changed();
+        changed |= ui.checkbox(&mut self.settings.git_commit_reviewed, "Commit each page to Git when its review is complete").changed();
+        let w = &mut self.settings.workflow;
+        changed |= ui.checkbox(&mut w.focus_level, "In Review Mode, show only the level being reviewed").changed();
+        changed |= ui.checkbox(&mut w.skip_checked, "In Review Mode, skip lines already confirmed on the transcription sheet").changed();
+        changed |= ui.checkbox(&mut w.least_sure_first, "In Review Mode, least sure lines first").changed();
+        if changed {
+            self.settings.save();
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Keyboard shortcuts…").clicked() {
+                self.dialogs.shortcuts = Some(None);
+            }
+            if ui.button("Pipeline (what pre-annotation runs)…").clicked() {
+                self.pipeline.open = true;
+            }
+            if ui.button("Models and their settings…").clicked() {
+                self.models_ui.open = true;
+            }
+        });
+        ui.label(RichText::new("The passes of Review Mode are chosen when it starts (F6), and kept for next time.").color(MUTED).size(11.0));
     }
 
     fn release_dialog(&mut self, ctx: &egui::Context) {
@@ -578,14 +805,46 @@ impl App {
                 }
             }
         }
-        egui::Window::new("Keyboard shortcuts").open(&mut open).default_width(420.0).vscroll(true).show(ctx, |ui| {
-            ui.label(RichText::new("Click a shortcut, then press the new key. 1–6 pick the level to draw; Space+drag moves the view, as do Shift+wheel (up and down) and Alt+wheel (sideways); Esc cancels.").color(MUTED).size(11.5));
-            egui::Grid::new("keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                for (id, name, _) in ACTIONS {
-                    ui.label(name);
-                    let label = if capture.as_deref() == Some(id) { "press a key…".to_string() } else { self.settings.shortcut(id) };
-                    if ui.button(RichText::new(label).monospace()).clicked() {
+        egui::Window::new("Keyboard shortcuts").open(&mut open).default_width(520.0).default_height(560.0).vscroll(true).show(ctx, |ui| {
+            ui.label(RichText::new("Click a shortcut, then press the new key (Esc cancels); ✕ leaves an action without a key. Every action of the menus is here. 1–6 pick the level to draw; Space+drag moves the view, as do Shift+wheel (up and down) and Alt+wheel (sideways).").color(MUTED).size(11.5));
+            let sid = egui::Id::unique("shortcut-search");
+            let mut q: String = ui.data_mut(|d| d.get_temp::<String>(sid).unwrap_or_default());
+            ui.add(TextEdit::singleline(&mut q).hint_text("Search actions or keys").desired_width(f32::INFINITY));
+            ui.data_mut(|d| d.insert_temp(sid, q.clone()));
+            let ql = q.to_lowercase();
+            // the same key on two actions of the same kind (Review Mode keys only act there)
+            let kind = |id: &str| if id.starts_with("review_") { 1 } else { 0 };
+            let mut used: BTreeMap<(u8, String), Vec<&str>> = BTreeMap::new();
+            for &(id, _, _) in ACTIONS {
+                let k = self.settings.shortcut(id);
+                if !k.is_empty() {
+                    used.entry((kind(id), k)).or_default().push(id);
+                }
+            }
+            egui::Grid::new("keys").num_columns(3).spacing([12.0, 4.0]).striped(true).show(ui, |ui| {
+                for &(id, name, _) in ACTIONS {
+                    let key = self.settings.shortcut(id);
+                    if !ql.is_empty() && !name.to_lowercase().contains(&ql) && !key.to_lowercase().contains(&ql) {
+                        continue;
+                    }
+                    let clash = used.get(&(kind(id), key.clone())).filter(|v| v.len() > 1).map(|v| v.iter().filter(|x| **x != id).filter_map(|x| ACTIONS.iter().find(|a| a.0 == *x).map(|a| a.1)).collect::<Vec<_>>().join(", "));
+                    let l = ui.label(name);
+                    if let Some(c) = &clash {
+                        l.on_hover_text(format!("Same key as: {c}"));
+                    }
+                    let label = if capture.as_deref() == Some(id) { "press a key…".to_string() } else if key.is_empty() { "—".to_string() } else { key.clone() };
+                    let mut text = RichText::new(label).monospace();
+                    if clash.is_some() {
+                        text = text.color(WARN);
+                    }
+                    if ui.button(text).clicked() {
                         new_capture = Some(id.to_string());
+                    }
+                    if !key.is_empty() && ui.small_button("✕").on_hover_text("No key for this action").clicked() {
+                        self.settings.shortcuts.insert(id.to_string(), String::new());
+                        self.settings.save();
+                    } else if key.is_empty() {
+                        ui.label("");
                     }
                     ui.end_row();
                 }
@@ -682,4 +941,60 @@ impl App {
             });
         });
     }
+}
+
+/// The sections of Project settings and the words that find them.
+pub const SETTING_SECTIONS: &[(&str, &str)] = &[
+    ("Annotation levels", "levels required optional disabled panel balloon container region line word character char class rule"),
+    ("Review policy", "reviewers approval approve self gold aspects disagreement adjudicate states policy version independent"),
+    ("Text types and defaults", "text type class classes colour color tags attributes monospace furigana default language script writing mode vertical horizontal licence license"),
+    ("Project fields", "custom fields namespace choice number required"),
+    ("Reading order", "reading order direction right left manga panels balloons strategy tiers columns 4-koma suggest unordered outside sequence"),
+    ("Quick review", "quick review required fields confirm inferred batch metadata zoom fill view low confidence tilt straighten character boxes spaces punctuation latin"),
+    ("Picture levels", "levels black white grey gray gamma midtones threshold binarize preprocess models see scan contrast"),
+    ("Tools", "tools magic wand balloon light gap outline line polygon"),
+    ("AI", "ai models pre-annotation import second reader pp-ocr version pin cache pipeline"),
+    ("Validation", "validation problems errors warnings severity rules export block"),
+    ("Exports", "exports release split train validation test seed restricted"),
+    ("This computer", "computer name user autosave save full screen text beside git commit shortcuts keyboard keys pipeline models review mode focus skip least sure missing"),
+];
+
+/// A section heading when the search finds it (every word in its title or its words).
+fn sec(ui: &mut Ui, q: &str, jump: &mut Option<String>, title: &str) -> bool {
+    let words = SETTING_SECTIONS.iter().find(|x| x.0 == title).map(|x| x.1).unwrap_or("");
+    let hay = format!("{} {}", title.to_lowercase(), words);
+    let ql = q.trim().to_lowercase();
+    if !ql.is_empty() && !ql.split_whitespace().all(|w| hay.contains(w)) {
+        return false;
+    }
+    ui.separator();
+    let r = ui.heading(title);
+    if jump.as_deref() == Some(title) {
+        r.scroll_to_me(Some(egui::Align::TOP));
+        *jump = None;
+    }
+    true
+}
+
+fn presets_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(home.join("labeldesk").join("presets"))
+}
+
+/// Saved presets on this computer: (name, file).
+pub fn list_presets() -> Vec<(String, PathBuf)> {
+    let Some(dir) = presets_dir() else { return Vec::new() };
+    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).map(|p| (p.file_stem().unwrap_or_default().to_string_lossy().to_string(), p)).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Save project settings as a preset for any project.
+pub fn save_preset(name: &str, cfg: &ProjectConfig) -> Result<PathBuf, String> {
+    let dir = presets_dir().ok_or("no configuration folder")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+    let path = dir.join(format!("{}.json", safe.trim()));
+    crate::util::atomic_write(&path, to_json(cfg).as_bytes()).map_err(|e| e.to_string())?;
+    Ok(path)
 }

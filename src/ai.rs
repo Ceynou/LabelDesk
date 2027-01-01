@@ -67,6 +67,15 @@ pub struct Job {
     /// Model choices of this computer (variants, where each model runs, runtime paths).
     pub zoo: zoo::Options,
     pub reader: Reader,
+    /// Levels applied to the picture before the model reads it.
+    pub levels: PictureLevels,
+}
+
+/// The job's picture, as the models see it (the project's levels applied).
+fn job_image(job: &Job) -> Result<image::RgbaImage, String> {
+    let mut img = crate::util::open_image(&job.image_path)?.to_rgba8();
+    job.levels.apply(&mut img);
+    Ok(img)
 }
 
 pub enum Event {
@@ -196,7 +205,7 @@ pub fn run_job(a: &mut dyn OcrAdapter, job: &Job) -> Result<InferenceRun, String
     let scope;
     match &job.kind {
         JobKind::Page | JobKind::Region { .. } => {
-            let img = crate::util::open_image(&job.image_path)?.to_rgba8();
+            let img = job_image(job)?;
             let (offset, view) = match &job.kind {
                 JobKind::Region { min, max } => {
                     scope = RunScope::Region { min: *min, max: *max };
@@ -228,7 +237,7 @@ pub fn run_job(a: &mut dyn OcrAdapter, job: &Job) -> Result<InferenceRun, String
             }
         }
         JobKind::Recognize { annotation_id, quad, target_size, rectified } => {
-            let img = crate::util::open_image(&job.image_path)?.to_rgba8();
+            let img = job_image(job)?;
             let crop = annotation_crop(&img, quad, *target_size, *rectified)?;
             let transform = if *rectified { "rectified" } else { "axis_aligned_crop" };
             scope = RunScope::Annotation { annotation_id: annotation_id.clone(), transform: transform.into(), quad: *quad, target_size: *target_size };
@@ -241,7 +250,7 @@ pub fn run_job(a: &mut dyn OcrAdapter, job: &Job) -> Result<InferenceRun, String
             predictions.push(prediction_single(*quad, r.text, r.score));
         }
         JobKind::SecondReading { items } => {
-            let img = crate::util::open_image(&job.image_path)?.to_rgba8();
+            let img = job_image(job)?;
             scope = RunScope::Page;
             config.insert("task".into(), SECOND_READING.into());
             for (i, (id, quad, size, rectified)) in items.iter().enumerate() {
@@ -310,7 +319,7 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
         .map_err(name)?;
         return Ok((run, None));
     }
-    let img = crate::util::open_image(&job.image_path)?.to_rgba8();
+    let img = job_image(job)?;
     let mut predictions = Vec::new();
     let mask = None;
     let (model, mut config, scope) = match &job.kind {
@@ -325,9 +334,23 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
             let m = cached!(cache.charspot, o, zoo::Charspot, ZooId::Charspot, ready);
             let mut i = 0usize;
             for (block_id, quad) in blocks {
+                // an upright block is cut out; a turned or distorted one is flattened first and
+                // what is found in it is mapped back through the same perspective
+                let upright = crate::assist::is_upright_quad(quad);
                 let (lo, hi) = geom::bounds(quad);
-                let Some(crop) = geom::crop(&img, lo, hi) else { continue };
-                let off = [lo[0].floor().max(0.0), lo[1].floor().max(0.0)];
+                let (crop, to_page): (image::RgbaImage, Box<dyn Fn(P) -> P>) = if upright {
+                    let Some(crop) = geom::crop(&img, lo, hi) else { continue };
+                    let off = [lo[0].floor().max(0.0), lo[1].floor().max(0.0)];
+                    (crop, Box::new(move |p: P| [p[0] + off[0], p[1] + off[1]]))
+                } else {
+                    let q = if geom::quad_order_ok(quad) { *quad } else { geom::order_quad(*quad) };
+                    let (w, h) = geom::proposed_size(&q);
+                    let Some(flat) = geom::warp_quad(&img, &q, w, h) else { continue };
+                    let (fw, fh) = (flat.width() as f64, flat.height() as f64);
+                    let Some(hm) = geom::homography(&[[0.0, 0.0], [fw, 0.0], [fw, fh], [0.0, fh]], &q) else { continue };
+                    (flat, Box::new(move |p: P| geom::apply_h(&hm, p)))
+                };
+                let map_box = |b: [f64; 4]| -> [P; 4] { [to_page([b[0], b[1]]), to_page([b[2], b[1]]), to_page([b[2], b[3]]), to_page([b[0], b[3]])].map(|p| [geom::r2(p[0]), geom::r2(p[1])]) };
                 let chars = m.read(&crop)?;
                 let (vertical, lines) = zoo::group_lines(&chars, m.line_gap);
                 for (li, line) in lines.iter().enumerate() {
@@ -336,13 +359,10 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
                         let c = chars[k].bbox;
                         b = [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[2]), b[3].max(c[3])];
                     }
-                    let lb = [b[0] + off[0] - 1.0, b[1] + off[1] - 1.0, b[2] + off[0] + 1.0, b[3] + off[1] + 1.0];
+                    let lb = [b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0];
                     // a slanted line gets a box along it
                     let tilted = line_tilt(line.iter().map(|&k| chars[k].bbox).collect::<Vec<_>>().as_slice(), vertical).and_then(|deg| {
-                        let pts: Vec<P> = line.iter().flat_map(|&k| {
-                            let c = chars[k].bbox;
-                            [[c[0] + off[0], c[1] + off[1]], [c[2] + off[0], c[1] + off[1]], [c[2] + off[0], c[3] + off[1]], [c[0] + off[0], c[3] + off[1]]]
-                        }).collect();
+                        let pts: Vec<P> = line.iter().flat_map(|&k| map_box(chars[k].bbox)).collect();
                         crate::assist::oriented_box(&pts, deg, 1.0).and_then(|g| g.corners())
                     });
                     let text: String = line.iter().map(|&k| chars[k].text.as_str()).collect();
@@ -350,7 +370,7 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
                     let line_index = i;
                     predictions.push(Prediction {
                         index: i,
-                        quad: tilted.map(|q| q.map(|p| [geom::r2(p[0]), geom::r2(p[1])])).unwrap_or_else(|| box_quad(&lb)),
+                        quad: tilted.map(|q| q.map(|p| [geom::r2(p[0]), geom::r2(p[1])])).unwrap_or_else(|| map_box(lb)),
                         text,
                         recognition_score: Some(r4(score)),
                         level: Some(Level::Line),
@@ -361,8 +381,7 @@ pub fn run_zoo(cache: &mut ZooCache, job: &Job, ready: &dyn Fn(ZooId, ModelRef))
                     i += 1;
                     for &k in line {
                         let c = &chars[k];
-                        let cb = [c.bbox[0] + off[0], c.bbox[1] + off[1], c.bbox[2] + off[0], c.bbox[3] + off[1]];
-                        predictions.push(Prediction { index: i, quad: box_quad(&cb), text: c.text.clone(), detection_score: Some(r4(c.score)), level: Some(Level::Char), parent: Some(line_index), ..Default::default() });
+                        predictions.push(Prediction { index: i, quad: map_box(c.bbox), text: c.text.clone(), detection_score: Some(r4(c.score)), level: Some(Level::Char), parent: Some(line_index), ..Default::default() });
                         i += 1;
                     }
                 }
@@ -641,7 +660,7 @@ pub fn apply_run(page: &mut PageFile, mut run: InferenceRun, cfg: &ProjectConfig
         });
         if level == Level::Char || p.parent_id.is_some() && level == Level::Line {
             // the model read them in this order
-            let n = page.annotations.iter().filter(|x| x.level == level && x.parent == a.parent).count();
+            let n = page.annotations.iter().filter(|x| crate::assist::same_sequence(x, &a) && x.reading_order.is_some()).count();
             a.reading_order = Some(n as u32 + 1);
             a.reading = Some(ReadingInfo { source: Some(OrderSource::Suggested), ..Default::default() });
             a.provenance.fields.insert("reading_order".into(), FieldState::Inferred);

@@ -32,6 +32,7 @@ mod schema;
 mod store;
 mod util;
 mod validate;
+mod wand;
 
 use std::path::PathBuf;
 

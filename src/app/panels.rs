@@ -173,10 +173,16 @@ impl App {
                     ui.close();
                 }
                 let n = self.selection.len();
-                if ui.add_enabled(n == 1, egui::Button::new("Split   S")).clicked() {
+                if ui.add_enabled(n == 1, egui::Button::new(format!("Split   {}", self.settings.shortcut("split")))).clicked() {
                     self.split_selection(&ctx);
                     ui.close();
                 }
+                ui.menu_button("Split into…", |ui| {
+                    for id in ["split_3", "split_4", "split_rows", "split_columns"] {
+                        self.action_item(ui, id, n == 1);
+                    }
+                    ui.label(RichText::new("More parts: right-click the box → Split").color(MUTED).size(11.0));
+                });
                 if ui.add_enabled(n >= 2, egui::Button::new("Merge   M")).clicked() {
                     self.merge_selection(&ctx);
                     ui.close();
@@ -185,6 +191,7 @@ impl App {
                     self.delete_selection();
                     ui.close();
                 }
+                self.action_item(ui, "delete_page", self.cur().is_some());
                 ui.separator();
                 if ui.add_enabled(n > 0, egui::Button::new(format!("Fit to the text   {}", self.settings.shortcut("tighten")))).on_hover_text("Grows a box over strokes it cuts off, or shrinks it to its strokes").clicked() {
                     self.tighten_selection(&ctx);
@@ -223,6 +230,7 @@ impl App {
                     self.make_regions(&ctx);
                     ui.close();
                 }
+                self.action_item(ui, "lines_from_chars", self.cur().is_some());
                 if ui.button("Find ruby (furigana) in the text regions of this page").on_hover_text("In each text region whose lines are drawn and that has no furigana yet: ink outside the lines, small and right beside a line, becomes furigana boxes").clicked() {
                     self.find_ruby(None, &ctx);
                     ui.close();
@@ -529,10 +537,14 @@ impl App {
                 Tool::Order => ("Reading order", "Click items in the order a reader reads them. Starting a group renumbers it."),
                 Tool::Link => ("Link", "With items selected, click their parent (bubble, panel…)."),
                 Tool::AiRegion => ("AI region", "Drag around a text region: it is added, and charspot reads its lines, text and characters in the background."),
+                Tool::Wand => ("Magic wand", "Click inside a balloon (its light area): its outline becomes a polygon label at the level chosen on the left (balloon unless a panel or region is chosen). Project settings → Tools sets how light and how gaps are closed."),
                 Tool::PanelCut => ("Panel cut", "Drag an area: it becomes a panel, minus the panels it touches and any boxes you had selected. Then click a box to take it out of that panel too."),
                 Tool::Mask => ("Mask", "Click a text label, then paint its mask on the text alone: B brush, E eraser, G fill, L lasso, M box, [ ] size, 1–3 kind, N next, Enter right. Drag elsewhere to move the view; Esc leaves."),
             };
             ui.label(RichText::new(name).strong().color(ACCENT));
+            if self.show_levels {
+                ui.label(RichText::new("as the models see it").strong().color(WARN)).on_hover_text("The page is shown with the project's picture levels; right-click the page to show it as it is");
+            }
             ui.label(RichText::new(hint).color(MUTED).size(12.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(p) = self.cur() {
@@ -644,6 +656,7 @@ impl App {
         let row_h = 66.0;
         let mut budget = 1;
         let mut clicked = None;
+        let mut page_action: Option<(usize, &str)> = None;
         let errors: HashMap<&str, usize> = self.issues.iter().filter(|i| i.severity == Severity::Error).fold(HashMap::new(), |mut m, i| {
             *m.entry(i.page_id.as_str()).or_default() += 1;
             m
@@ -723,8 +736,50 @@ impl App {
                 if resp.clicked() {
                     clicked = Some(idx);
                 }
+                resp.context_menu(|ui| {
+                    for (label, act) in [("Open", "open"), ("Review this page…", "review"), ("Pre-annotate", "ai"), ("Mark complete", "complete"), ("Mark not complete", "incomplete")] {
+                        if ui.button(label).clicked() {
+                            page_action = Some((idx, act));
+                            ui.close();
+                        }
+                    }
+                    for (label, act) in [("Panels read in columns (4-koma)", "cols"), ("Panels read in rows", "rows"), ("Panels read as the project says", "projlayout")] {
+                        if ui.button(label).clicked() {
+                            page_action = Some((idx, act));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(RichText::new("Delete from the project…").color(BAD)).clicked() {
+                        page_action = Some((idx, "remove"));
+                        ui.close();
+                    }
+                });
             }
         });
+        if let Some((idx, act)) = page_action {
+            // a page picked among several acts on all of them
+            let pages: Vec<usize> = if self.page_sel.contains(&idx) { self.page_sel.iter().copied().collect() } else { vec![idx] };
+            match act {
+                "open" => self.go_to(idx),
+                "review" => {
+                    self.go_to(idx);
+                    self.start_review(super::review_mode::Scope::ThisPage);
+                }
+                "ai" => self.pre_annotate(&pages, &ctx),
+                "complete" => self.mark_pages_complete(&pages, &ctx),
+                "incomplete" => {
+                    for i in pages {
+                        self.op_on(i, |p, _, _, _| p.completeness.complete = false);
+                    }
+                }
+                "cols" => self.set_panel_layout(&pages, Some(OrderStrategy::Columns), &ctx),
+                "rows" => self.set_panel_layout(&pages, Some(OrderStrategy::Tiers), &ctx),
+                "projlayout" => self.set_panel_layout(&pages, None, &ctx),
+                "remove" => self.dialogs.remove_pages = pages.iter().filter_map(|&i| self.pages().get(i).map(|p| p.page_id.clone())).collect(),
+                _ => {}
+            }
+        }
         if let Some(i) = clicked {
             // Ctrl+click picks several pages for bulk actions, Shift+click a range
             let (cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
@@ -757,6 +812,7 @@ impl App {
                 (Tool::AiRegion, Icon::Ai, "AI: read a region", "tool_ai_region"),
                 (Tool::Mask, Icon::Brush, "Mask: paint instance masks", "tool_mask"),
                 (Tool::PanelCut, Icon::Rect, "Panel from an area, minus the panels it touches", "tool_panel_cut"),
+                (Tool::Wand, Icon::Polygon, "Magic wand: a balloon's outline from one click", "tool_wand"),
             ];
             for (t, icon, tip, action) in tools {
                 let tip = format!("{tip}  ({})", self.settings.shortcut(action));

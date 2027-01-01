@@ -1,5 +1,5 @@
 use super::*;
-use eframe::egui::{Align2, CursorIcon, FontId, PointerButton, Pos2, Sense, StrokeKind, pos2};
+use eframe::egui::{Align2, CursorIcon, FontId, PointerButton, Pos2, RichText, Sense, StrokeKind, pos2};
 
 #[derive(Clone, Copy)]
 pub struct Xf {
@@ -29,12 +29,24 @@ pub fn triangulate(pts: &[Pos2]) -> Vec<[usize; 3]> {
     if n < 3 {
         return Vec::new();
     }
-    let mut idx: Vec<usize> = (0..n).collect();
-    let area: f32 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum();
+    // corners in the middle of a straight side are left out: with them, an ear could reach past
+    // a notch and fill outside the shape (outlines made of steps have many)
+    let cross = |a: Pos2, b: Pos2, c: Pos2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let mut idx: Vec<usize> = (0..n).filter(|&i| {
+        let (a, b, c) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+        let len = (c - a).length().max(1e-6);
+        cross(a, b, c).abs() / len > 1e-3 && (b - a).length() > 1e-4
+    }).collect();
+    if idx.len() < 3 {
+        return Vec::new();
+    }
+    let area: f32 = (0..idx.len()).map(|k| {
+        let (p, q) = (pts[idx[k]], pts[idx[(k + 1) % idx.len()]]);
+        p.x * q.y - q.x * p.y
+    }).sum();
     if area < 0.0 {
         idx.reverse();
     }
-    let cross = |a: Pos2, b: Pos2, c: Pos2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     let mut tris = Vec::new();
     while idx.len() > 3 {
         let m = idx.len();
@@ -45,7 +57,9 @@ pub fn triangulate(pts: &[Pos2]) -> Vec<[usize; 3]> {
             if cross(a, b, c) <= 0.0 {
                 continue;
             }
-            let inside = idx.iter().any(|&j| j != ia && j != ib && j != ic && cross(a, b, pts[j]) > 0.0 && cross(b, c, pts[j]) > 0.0 && cross(c, a, pts[j]) > 0.0);
+            // a corner on the ear's edge counts as inside: the ear would cut across the shape
+            let on = |p: Pos2| p == a || p == b || p == c;
+            let inside = idx.iter().any(|&j| j != ia && j != ib && j != ic && !on(pts[j]) && cross(a, b, pts[j]) >= -1e-4 && cross(b, c, pts[j]) >= -1e-4 && cross(c, a, pts[j]) >= -1e-4);
             if inside {
                 continue;
             }
@@ -468,7 +482,9 @@ impl App {
         // a click lands on the smallest label under the pointer: inside an unfinished group, a
         // label within one of its members counts as that member; elsewhere, a label that is
         // alone in its parent (nothing to order) counts as the parent
-        let active = self.order_parent.clone().filter(|cur| self.order_next > 1 && self.order_next <= group(self, cur) as u32);
+        // in a reading order review step, the step's parent is the only one
+        let step = (self.review_pass() == Some(crate::assist::Pass::ReadingOrder)).then(|| self.review_item().map(|i| i.annotation_id)).flatten();
+        let active = step.clone().or_else(|| self.order_parent.clone().filter(|cur| self.order_next > 1 && self.order_next <= group(self, cur) as u32));
         loop {
             let up = match &active {
                 Some(cur) => &a.parent != cur,
@@ -479,8 +495,13 @@ impl App {
                 None => break,
             }
         }
-        let id = a.id.clone();
-        let id = id.as_str();
+        if let Some(want) = &step {
+            if &a.parent != want {
+                let inside = want.as_deref().and_then(|p| self.ann(p)).map(|p| format!("inside this {}", p.level.name().to_lowercase())).unwrap_or_else(|| "at the top of the page".into());
+                self.flash(format!("This step orders the labels {inside}: click those"), ctx);
+                return;
+            }
+        }
         if let Some(cur) = self.order_parent.clone() {
             let total = group(self, &cur);
             if cur != a.parent && self.order_next > 1 && self.order_next <= total as u32 {
@@ -490,37 +511,69 @@ impl App {
                 return;
             }
         }
-        if crate::assist::is_unordered(&a, &cfg) {
+        if self.cur().is_some_and(|p| crate::assist::read_outside(p, &a, &cfg)) {
             self.flash("This label is read outside the order (its text type)", ctx);
             return;
         }
         let fresh = self.order_parent.as_ref() != Some(&a.parent);
         if fresh {
             self.order_parent = Some(a.parent.clone());
-            self.order_next = 1;
+            self.order_clicked.clear();
         }
-        let n = self.order_next;
-        let level = a.level;
-        let parent = a.parent.clone();
-        let id = id.to_string();
-        self.commit();
-        if let Some(page) = self.cur_mut() {
-            if fresh {
-                for x in page.annotations.iter_mut().filter(|x| x.parent == parent && x.level == level) {
-                    x.reading_order = None;
-                }
+        if let Some(k) = self.order_clicked.iter().position(|x| x == &a.id) {
+            if k + 1 == self.order_clicked.len() {
+                // the last click again takes it back
+                self.order_clicked.pop();
+                self.order_next = self.order_clicked.len() as u32 + 1;
+                self.flash("Took the last click back", ctx);
+            } else {
+                self.flash(format!("Already number {} (click the last one again to take it back)", k + 1), ctx);
             }
-            if let Some(x) = page.get_mut(&id) {
-                x.reading_order = Some(n);
-            }
+            return;
         }
-        self.commit();
-        self.order_next += 1;
-        let total = group(self, &parent);
-        if n as usize >= total {
+        self.order_clicked.push(a.id.clone());
+        let clicked = self.order_clicked.clone();
+        // the clicked labels first, in click order; the others after them, as they were
+        self.op(move |page, cfg, _, _| crate::assist::order_first(page, cfg, &clicked));
+        let n = self.order_clicked.len();
+        self.order_next = n as u32 + 1;
+        let total = group(self, &a.parent);
+        if n >= total {
             self.flash(format!("All {total} in order. Click a label elsewhere to order the labels around it."), ctx);
         } else {
-            self.flash(format!("Reading order {n} of {total} set; keep clicking in reading order (Esc stops)."), ctx);
+            self.flash(format!("{n} of {total} in order; keep clicking in reading order (the rest follow as they were; Esc stops)."), ctx);
+        }
+    }
+
+    /// The magic wand: the light area around `c`, closed by its dark line, becomes a polygon
+    /// label (a balloon unless a panel or a region is the level to draw).
+    pub fn wand_click(&mut self, c: P, ctx: &egui::Context) {
+        let Some(pid) = self.cur_id() else { return };
+        let Some(img) = self.page_image(&pid) else { return };
+        let cfg = self.cfg();
+        let t = cfg.tools;
+        let poly = if cfg.picture.enabled {
+            let mut im = (*img).clone();
+            cfg.picture.apply(&mut im);
+            crate::wand::outline_at(&im, c, t.wand_light, t.wand_gap as u32, t.wand_include_line)
+        } else {
+            crate::wand::outline_at(&img, c, t.wand_light, t.wand_gap as u32, t.wand_include_line)
+        };
+        match poly {
+            Ok(points) => {
+                let keep = self.draw_level;
+                if !matches!(self.draw_level, Level::Panel | Level::Container | Level::Region) {
+                    self.draw_level = Level::Container;
+                }
+                let level = self.draw_level;
+                let id = self.new_annotation(Geometry::Polygon { points });
+                self.draw_level = keep;
+                if let Some(id) = id {
+                    self.selection = vec![id];
+                    self.flash(format!("{} outlined (Ctrl+Z undoes); adjust its corners if needed", level.name()), ctx);
+                }
+            }
+            Err(e) => self.error(e.message()),
         }
     }
 
@@ -588,87 +641,213 @@ impl App {
         }, ctx);
     }
 
-    fn canvas_menu(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let n = self.selection.len();
-        if n == 0 {
-            if ui.button("Run AI on this page").clicked() {
-                let p = self.page;
-                self.ai_job(p, ai::JobKind::Page);
-                ui.close();
-            }
-            if ui.button("Mark page inspected and complete").clicked() {
-                self.mark_inspected(true, false);
-                ui.close();
-            }
-            return;
-        }
-        ui.label(egui::RichText::new(format!("{n} selected")).color(MUTED));
-        let any_ai = self.selection.iter().any(|id| self.ann(id).is_some_and(|a| a.review.state == ReviewState::AiProposed));
-        if any_ai {
-            if ui.button("Accept AI proposal   Y").clicked() {
-                self.accept_ai();
-                ui.close();
-            }
-            if ui.button("Reject AI proposal   X").clicked() {
-                self.reject_ai("rejected from the canvas menu");
-                ui.close();
-            }
-        }
-        if ui.button("Submit for review").clicked() {
-            self.submit();
+    /// A menu entry for an action of [`ACTIONS`], with its shortcut; runs it when clicked.
+    pub(super) fn action_item(&mut self, ui: &mut Ui, id: &str, enabled: bool) {
+        let name = ACTIONS.iter().find(|a| a.0 == id).map(|a| a.1).unwrap_or(id);
+        let key = self.settings.shortcut(id);
+        let label = if key.is_empty() { name.to_string() } else { format!("{name}   {key}") };
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            let ctx = ui.ctx().clone();
+            self.run_action(id, &ctx);
             ui.close();
         }
-        if ui.button("Approve all aspects").clicked() {
-            self.approve(&Dimension::ALL, &ctx);
-            ui.close();
-        }
-        ui.separator();
-        ui.menu_button("Change level", |ui| {
-            for l in Level::DRAWABLE {
-                if ui.button(l.name()).clicked() {
-                    let sel = self.selection.clone();
-                    self.commit();
-                    if let Some(p) = self.cur_mut() {
-                        for id in &sel {
-                            if let Some(a) = p.get_mut(id) {
-                                a.level = l;
-                            }
-                        }
-                    }
-                    self.commit();
+    }
+
+    /// "Panels read…": rows, columns (4-koma), distance, or as the project says; the panels'
+    /// order is suggested again from the layout chosen.
+    pub(super) fn panel_layout_menu(&mut self, ui: &mut Ui, pages: &[usize]) {
+        let cur = if pages.len() == 1 { self.pages().get(pages[0]).and_then(|p| p.panel_layout) } else { None };
+        let proj = self.cfg().reading.strategy;
+        ui.menu_button("Panels read…", |ui| {
+            ui.label(RichText::new("Their order is suggested again from the layout").color(MUTED).size(11.0));
+            if ui.selectable_label(cur.is_none(), format!("as the project: {}", proj.name())).clicked() {
+                let ctx = ui.ctx().clone();
+                self.set_panel_layout(pages, None, &ctx);
+                ui.close();
+            }
+            for s in OrderStrategy::ALL {
+                if ui.selectable_label(cur == Some(s), s.name()).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.set_panel_layout(pages, Some(s), &ctx);
                     ui.close();
                 }
             }
         });
-        let text_sel = self.selection.iter().any(|id| self.ann(id).is_some_and(|a| a.level.is_text()));
-        if ui.add_enabled(text_sel, egui::Button::new(format!("Read the text again (AI)   {}", self.settings.shortcut("reread")))).on_hover_text("The model reads the label again, straightened first if it is slanted or distorted. With charspot its character boxes are redone too; a new reading replaces the model's own untouched one, otherwise it is added as an alternative.").clicked() {
+    }
+
+    /// The right-click menu of the page: for the selection, or for the page itself.
+    fn canvas_menu(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let n = self.selection.len();
+        if n == 0 {
+            if ui.button(format!("Pre-annotate this page   {}", self.settings.shortcut("ai_page"))).clicked() {
+                let p = self.page;
+                self.pre_annotate(&[p], &ctx);
+                ui.close();
+            }
+            self.action_item(ui, "review_page_now", true);
+            self.action_item(ui, "suggest_order", true);
+            self.panel_layout_menu(ui, &[self.page]);
+            self.action_item(ui, "find_ruby", true);
+            self.action_item(ui, "fit_page", true);
+            ui.separator();
+            if ui.button(format!("Mark page inspected and complete   {}", self.settings.shortcut("inspected"))).clicked() {
+                self.mark_inspected(true, false);
+                ui.close();
+            }
+            self.action_item(ui, "not_complete", self.cur().is_some_and(|p| p.completeness.complete));
+            let lv = if self.show_levels { "Show the picture as it is" } else { "Show the picture as the models see it" };
+            if ui.button(format!("{lv}   {}", self.settings.shortcut("levels_view"))).clicked() {
+                self.run_action("levels_view", &ctx);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(RichText::new("Delete this page from the project…").color(BAD)).clicked() {
+                self.run_action("delete_page", &ctx);
+                ui.close();
+            }
+            return;
+        }
+        let sel: Vec<Annotation> = self.selection.iter().filter_map(|id| self.ann(id).cloned()).collect();
+        let one = sel.first().cloned().filter(|_| n == 1);
+        ui.label(RichText::new(match &one {
+            Some(a) => format!("{} · {}", a.level.name(), if a.text().is_empty() { a.review.state.name().to_string() } else { a.text().replace('\n', " ").chars().take(20).collect() }),
+            None => format!("{n} selected"),
+        }).color(MUTED));
+        let any_ai = sel.iter().any(|a| a.review.state == ReviewState::AiProposed);
+        if any_ai {
+            if ui.button(format!("Accept AI proposal   {}", self.settings.shortcut("accept_ai"))).clicked() {
+                self.accept_ai();
+                ui.close();
+            }
+            if ui.button(format!("Reject AI proposal   {}", self.settings.shortcut("reject_ai"))).clicked() {
+                self.reject_ai("rejected from the canvas menu");
+                ui.close();
+            }
+        }
+        // reading the text, the same whatever the level (see App::reread)
+        let text_sel = sel.iter().any(|a| a.level.is_text());
+        let read_name = match one.as_ref().map(|a| a.level) {
+            Some(Level::Region) => "Read into lines and characters (AI)",
+            Some(Level::Line | Level::Word) => "Read the line and its characters again (AI)",
+            _ => "Read the text again (AI)",
+        };
+        if ui.add_enabled(text_sel, egui::Button::new(format!("{read_name}   {}", self.settings.shortcut("reread")))).on_hover_text("A region without lines is read into lines and characters; a region with lines has its lines read again; a line is read again with its characters. Slanted or distorted shapes are flattened along their own corners first. A new reading replaces the model's own untouched one, otherwise it is added as an alternative.").clicked() {
             self.reread_selected();
             ui.close();
         }
-        if ui.button("Split   S").clicked() {
-            self.split_selection(&ctx);
+        if ui.button(format!("Fit to the text   {}", self.settings.shortcut("tighten"))).clicked() {
+            self.tighten_selection(&ctx);
             ui.close();
         }
-        if ui.add_enabled(n >= 2, egui::Button::new("Merge   M")).clicked() {
+        if self.outline_for(true).is_some() {
+            self.action_item(ui, "outline", true);
+        }
+        ui.menu_button("Split", |ui| {
+            if ui.add_enabled(n == 1, egui::Button::new(format!("In two (along the writing)   {}", self.settings.shortcut("split")))).clicked() {
+                self.split_selection(&ctx);
+                ui.close();
+            }
+            for id in ["split_3", "split_4", "split_rows", "split_columns"] {
+                self.action_item(ui, id, n == 1);
+            }
+            ui.horizontal(|ui| {
+                ui.label("Into");
+                let nid = egui::Id::unique("split-n");
+                let mut k: usize = ui.data_mut(|d| d.get_temp(nid).unwrap_or(5));
+                ui.add(egui::DragValue::new(&mut k).range(2..=40));
+                ui.data_mut(|d| d.insert_temp(nid, k));
+                if ui.add_enabled(n == 1, egui::Button::new("rows")).clicked() {
+                    self.split_into(k, crate::app::SplitAxis::Rows, &ctx);
+                    ui.close();
+                }
+                if ui.add_enabled(n == 1, egui::Button::new("columns")).clicked() {
+                    self.split_into(k, crate::app::SplitAxis::Columns, &ctx);
+                    ui.close();
+                }
+            });
+        });
+        if ui.add_enabled(n >= 2, egui::Button::new(format!("Merge   {}", self.settings.shortcut("merge")))).clicked() {
             self.merge_selection(&ctx);
             ui.close();
         }
-        if ui.button("Remove parent link").clicked() {
-            let sel = self.selection.clone();
-            self.commit();
-            if let Some(p) = self.cur_mut() {
-                for id in &sel {
-                    if let Some(a) = p.get_mut(id) {
-                        a.parent = None;
-                    }
+        if ui.button(format!("Group into a parent   {}", self.settings.shortcut("make_regions"))).clicked() {
+            self.make_regions(&ctx);
+            ui.close();
+        }
+        let lines = sel.iter().filter(|a| matches!(a.level, Level::Line | Level::Word | Level::Region)).count();
+        if lines >= 2 {
+            self.action_item(ui, "link_lines", true);
+        }
+        if self.cur().is_some_and(|p| self.selection.iter().any(|id| crate::assist::linked_text(p, id).len() > 1)) {
+            self.action_item(ui, "unlink_lines", true);
+        }
+        if sel.iter().any(|a| a.level == Level::Region) {
+            self.action_item(ui, "find_ruby", true);
+            self.action_item(ui, "lines_from_chars", true);
+        }
+        ui.menu_button("Text type", |ui| {
+            for c in self.cfg().text_classes {
+                if ui.button(&c.name).clicked() {
+                    let id = c.id.clone();
+                    let n = self.batch("classes", move |a, _, _| a.classes = [id.clone()].into_iter().collect());
+                    self.flash(format!("{n} label(s) set to {}", c.name), &ctx);
+                    ui.close();
                 }
             }
-            self.commit();
+        });
+        ui.menu_button("Change level", |ui| {
+            for l in Level::DRAWABLE {
+                if ui.button(l.name()).clicked() {
+                    let ids = self.selection.clone();
+                    self.op(move |p, _, _, _| {
+                        for id in &ids {
+                            if let Some(a) = p.get_mut(id) {
+                                a.level = l;
+                            }
+                        }
+                    });
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Shape", |ui| {
+            for id in ["to_box", "to_quad", "to_polygon"] {
+                self.action_item(ui, id, true);
+            }
+        });
+        ui.menu_button("Select", |ui| {
+            self.action_item(ui, "select_inside", true);
+            self.action_item(ui, "select_parent", sel.iter().any(|a| a.parent.is_some()));
+        });
+        self.action_item(ui, "copy_text", text_sel);
+        ui.separator();
+        if ui.button(format!("Order the labels beside this one   {}", self.settings.shortcut("tool_order"))).on_hover_text("The reading order tool, starting with this label as number 1").clicked() {
+            let first = self.selection.first().cloned();
+            self.set_tool(Tool::Order);
+            if let Some(id) = first {
+                self.assign_order(&id, &ctx);
+            }
+            ui.close();
+        }
+        ui.menu_button("Review", |ui| {
+            if ui.button(format!("Submit for review   {}", self.settings.shortcut("submit"))).clicked() {
+                self.submit();
+                ui.close();
+            }
+            if ui.button(format!("Approve all aspects   {}", self.settings.shortcut("approve"))).clicked() {
+                self.approve(&Dimension::ALL, &ctx);
+                ui.close();
+            }
+            self.action_item(ui, "reset_review", true);
+            self.action_item(ui, "reset_review_inside", true);
+        });
+        if ui.button(format!("Hide   {}", self.settings.shortcut("hide"))).clicked() {
+            self.hide_selection(&ctx);
             ui.close();
         }
         ui.separator();
-        if ui.button("Delete   Del").clicked() {
+        if ui.button(RichText::new(format!("Delete   {}", self.settings.shortcut("delete"))).color(BAD)).clicked() {
             self.delete_selection();
             ui.close();
         }
@@ -978,6 +1157,11 @@ impl App {
                         }
                     }
                     Tool::Pan => {}
+                    Tool::Wand => {
+                        if inside {
+                            self.wand_click(c, &ctx);
+                        }
+                    }
                     Tool::Mask => {
                         // pick the label to mask (the one under the pointer, smallest first)
                         self.selection = self.hit_test(c, tol).into_iter().collect();
@@ -1271,12 +1455,13 @@ impl App {
                 };
                 // reviewing the order: only the parent's children are numbered
                 let order_focus = if order_review { focus.clone() } else { None };
-                let mut by_group: BTreeMap<(Option<&str>, Level), Vec<(&Annotation, Rect)>> = BTreeMap::new();
-                for (a, sr) in anns.iter().filter(|(a, _)| a.reading_order.is_some() && order_focus.as_ref().is_none_or(|f| f.contains(&a.id))) {
-                    by_group.entry((a.parent.as_deref(), a.level)).or_default().push((a, *sr));
+                // one sequence per parent (characters: their own, inside the line)
+                let mut by_group: BTreeMap<(Option<&str>, bool), Vec<(&Annotation, Rect)>> = BTreeMap::new();
+                for (a, sr) in anns.iter().filter(|(a, _)| a.reading_order.is_some() && crate::assist::in_sequence(page, a, &cfg) && order_focus.as_ref().is_none_or(|f| f.contains(&a.id))) {
+                    by_group.entry((a.parent.as_deref(), a.level == Level::Char)).or_default().push((a, *sr));
                 }
-                for ((parent, _), mut items) in by_group {
-                    let active = group.as_ref().map(|g| g.as_deref()) == Some(parent) || self.tool == Tool::Order;
+                for ((parent, chars), mut items) in by_group {
+                    let active = group.as_ref().map(|g| g.as_deref()) == Some(parent) && !chars;
                     if crowded && !active {
                         continue;
                     }
@@ -1379,6 +1564,15 @@ impl App {
                     painter.rect_filled(r, 2.0, if on { Color32::WHITE } else { pink });
                     painter.rect_stroke(r, 2.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Middle);
                 }
+            }
+            // the outline a region's lines (or a line's characters) would give: dashed violet
+            if let Some((_, g)) = self.outline_suggestion() {
+                let mut pts: Vec<Pos2> = g.outline().iter().map(|p| xf.s(*p)).collect();
+                if let Some(f) = pts.first().copied() {
+                    pts.push(f);
+                }
+                painter.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.6, Color32::from_rgb(190, 140, 255)), 6.0, 4.0));
+                hint(&painter, format!("Violet dashes: the outline of what it holds; {} takes it", self.settings.shortcut("outline")), Color32::from_rgb(190, 140, 255));
             }
             if self.review.as_ref().is_none_or(|r| r.geometry_edit || !r.overlay) {
                 if let Some(g) = self.tighten_suggestion() {

@@ -27,6 +27,21 @@ pub fn full_reviewers(a: &Annotation, policy: &ReviewPolicy) -> BTreeSet<String>
 /// A person changed annotation content: bump revision, record who, update field provenance and
 /// handle approvals of the changed aspects according to the project policy.
 pub fn on_edit(old: &Annotation, new: &mut Annotation, policy: &ReviewPolicy, user: &str, now: &str) {
+    // a flattening that describes the text region itself follows its shape, as long as its
+    // corners were still the shape's own
+    if new.geometry != old.geometry {
+        if let (Some(r), Some(oc), Some(nc)) = (new.rectification.as_mut(), old.geometry.corners(), new.geometry.corners()) {
+            let same = r.source.iter().zip(oc.iter()).all(|(a, b)| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01);
+            if r.role == QuadRole::TextRegion && same {
+                r.source = nc;
+                if !r.target_size_manual {
+                    let (w, h) = crate::geom::proposed_size(&nc);
+                    r.target_size = [w, h];
+                }
+                r.update_cache();
+            }
+        }
+    }
     let groups = new.changed_groups(old);
     if groups.is_empty() {
         return;

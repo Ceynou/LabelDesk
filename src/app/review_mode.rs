@@ -123,21 +123,35 @@ pub fn script_of(lang: &str) -> &'static str {
     }
 }
 
+/// The confidence a review step's U key changes, and what to call it.
+pub fn confidence_aspect(pass: Pass) -> (&'static str, &'static str) {
+    match pass {
+        Pass::LineBoxes | Pass::MissingBoxes | Pass::MissingRegions | Pass::MissingContainers | Pass::MissingPanels | Pass::Regions | Pass::Containers | Pass::Panels | Pass::CharBoxes | Pass::MissingChars | Pass::CharShapes | Pass::Masks => ("geometry", "shape"),
+        Pass::ReadingOrder => ("reading_order", "order"),
+        _ => ("transcription", "reading"),
+    }
+}
+
+/// A person said they are not certain of this aspect.
+pub fn is_unsure(a: &Annotation, aspect: &str) -> bool {
+    let c = match aspect {
+        "geometry" => a.confidence.geometry,
+        "reading_order" => a.confidence.reading_order,
+        _ => a.confidence.transcription,
+    };
+    matches!(c, Some(Confidence::Uncertain | Confidence::Low | Confidence::Medium))
+}
+
 /// Numbered quick options for a field (keys 1–9 pick them).
 pub fn options(field: &str, a: &Annotation, page: &PageFile, cfg: &ProjectConfig) -> Vec<(String, Answer)> {
     match field {
         "recognizability" => {
-            // the two-way answer first; the finer ones refine "not perfectly readable"
+            // yes or no; the finer answers stay available but are never required
             let mut v: Vec<(String, Answer)> = Recognizability::COARSE.iter().map(|r| (r.name().to_string(), Answer::Recog(*r))).collect();
             v.extend(Recognizability::ALL.iter().skip(1).map(|r| (r.name().to_string(), Answer::Recog(*r))));
             v
         }
-        "confidence" => vec![
-            ("Certain".into(), Answer::Confidence(Confidence::High)),
-            ("Uncertain".into(), Answer::Confidence(Confidence::Uncertain)),
-            ("Low".into(), Answer::Confidence(Confidence::Low)),
-            ("Medium".into(), Answer::Confidence(Confidence::Medium)),
-        ],
+        "confidence" => vec![("Certain".into(), Answer::Confidence(Confidence::High)), ("Not certain".into(), Answer::Confidence(Confidence::Uncertain))],
         "classes" => cfg.text_classes.iter().take(9).map(|c| (c.name.clone(), Answer::Class(c.id.clone()))).collect(),
         "language" => cfg.languages.iter().take(9).map(|l| (l.clone(), Answer::Lang(l.clone()))).collect(),
         "script" => {
@@ -161,10 +175,10 @@ pub fn options(field: &str, a: &Annotation, page: &PageFile, cfg: &ProjectConfig
         ],
         "mirrored" => vec![("No".into(), Answer::Mirrored(Some(false))), ("Yes".into(), Answer::Mirrored(Some(true))), ("Unknown".into(), Answer::Mirrored(None))],
         "occlusion" => vec![
-            ("None".into(), Answer::Occlusion(Some(None))),
-            ("Partial".into(), Answer::Occlusion(Some(Some(OcclusionLevel::Partial)))),
-            ("Severe".into(), Answer::Occlusion(Some(Some(OcclusionLevel::Severe)))),
-            ("Unknown".into(), Answer::Occlusion(None)),
+            ("Partly hidden by something".into(), Answer::Occlusion(Some(Some(OcclusionLevel::Partial)))),
+            ("Not hidden".into(), Answer::Occlusion(Some(None))),
+            ("Mostly hidden".into(), Answer::Occlusion(Some(Some(OcclusionLevel::Severe)))),
+            ("Can't tell".into(), Answer::Occlusion(None)),
         ],
         "quality" => vec![("No issues".into(), Answer::QualityOk)],
         "parent" => vec![("Stands alone".into(), Answer::StandsAlone)],
@@ -330,7 +344,7 @@ impl App {
             };
             let cfg = self.cfg();
             let page = &self.pages()[idx];
-            let items = assist::page_steps(page, &cfg, &s.workflow.order(), s.filter.as_ref(), s.workflow.skip_checked, s.workflow.least_sure_first);
+            let items = assist::workflow_steps(page, &cfg, &s.workflow, s.filter.as_ref());
             let known = page.annotations.iter().map(|a| a.id.clone()).collect();
             if items.is_empty() {
                 if let Some(r) = &mut self.review {
@@ -423,16 +437,30 @@ impl App {
             return Some(s);
         }
         let mut s: std::collections::HashSet<String> = self.selection.iter().cloned().collect();
-        let id = it.annotation_id?;
-        s.extend(assist::descendants(page, &id));
-        if self.settings.workflow.focus_level {
-            // every label of the level under review, and the item's own characters
-            if let Some(level) = page.get(&id).map(|a| a.level) {
-                s.extend(page.annotations.iter().filter(|a| a.level == level).map(|a| a.id.clone()));
+        let focus_level = self.settings.workflow.focus_level;
+        // a page step about one level (drawing missing regions, grouping lines into regions…):
+        // only that level, and for grouping the lines still outside any region
+        let Some(id) = it.annotation_id else {
+            let level = it.pass.draw_level().filter(|_| focus_level)?;
+            s.extend(page.annotations.iter().filter(|a| a.level == level).map(|a| a.id.clone()));
+            if it.pass == Pass::Regions {
+                s.extend(page.annotations.iter().filter(|a| matches!(a.level, Level::Line | Level::Word) && !assist::has_ancestor(page, a, Level::Region)).map(|a| a.id.clone()));
+            }
+            return Some(s);
+        };
+        if focus_level {
+            // every label of the level under review; a line's (or word's) own characters, and
+            // the characters of a character step
+            if let Some(a) = page.get(&id) {
+                s.extend(page.annotations.iter().filter(|x| x.level == a.level).map(|x| x.id.clone()));
+                if matches!(a.level, Level::Line | Level::Word) {
+                    s.extend(assist::descendants(page, &id));
+                }
             }
             s.insert(id);
             return Some(s);
         }
+        s.extend(assist::descendants(page, &id));
         s.insert(id);
         for id in &self.selection {
             if let Some(p) = page.get(id).and_then(|a| a.parent.clone()) {
@@ -487,8 +515,9 @@ impl App {
             // numbers for what has none, then clicking the children in order renumbers them
             self.prepare_order();
             self.set_tool(Tool::Order);
-            self.order_parent = None;
+            self.order_parent = Some(it.annotation_id.clone());
             self.order_next = 1;
+            self.order_clicked.clear();
         }
         if let Some(r) = &mut self.review {
             r.session.pos = p;
@@ -515,32 +544,38 @@ impl App {
     /// Leaving a page step: steps after it are rebuilt so new boxes are reviewed too.
     fn rebuild_after_page_step(&mut self) {
         let Some(it) = self.review_item() else { return };
-        if !it.pass.per_page() {
+        // only the page step itself: leaving one region's own step keeps the regions after it
+        if !it.pass.per_page() || it.annotation_id.is_some() {
             return;
         }
         let Some(r) = &self.review else { return };
-        let order = r.session.workflow.order();
+        let wf = r.session.workflow.clone();
+        let order = wf.order();
         let Some(k) = order.iter().position(|p| *p == it.pass) else { return };
-        let later: Vec<Pass> = order[k + 1..].to_vec();
+        // a level's page step is followed by that level's boxes, one by one: rebuilt too, so
+        // boxes drawn or grouped in the page step get their own steps
+        let later: Vec<Pass> = if it.pass.box_level().is_some() { order[k..].to_vec() } else { order[k + 1..].to_vec() };
         let earlier_items: Vec<Pass> = order[..k].iter().copied().filter(|p| !p.per_page()).collect();
         let (filter, skip, known, pos, sure) = (r.session.filter.clone(), r.session.workflow.skip_checked, r.session.known.clone(), r.session.pos, r.session.workflow.least_sure_first);
         let cfg = self.cfg();
         let Some(page) = self.cur() else { return };
         let mut extra = Vec::new();
-        // boxes added at the end of the page go through the item passes they missed
-        if it.pass == Pass::MissingBoxes {
+        // boxes drawn in a late "missing" step go through the item passes they missed
+        if it.pass.draws_missing() {
             let new: BTreeSet<String> = page.annotations.iter().filter(|a| !known.contains(&a.id)).map(|a| a.id.clone()).filter(|id| filter.as_ref().is_none_or(|f| f.contains(id))).collect();
             if !new.is_empty() {
                 extra = assist::page_steps(page, &cfg, &earlier_items, Some(&new), skip, sure);
             }
         }
-        let rest = assist::page_steps(page, &cfg, &later, filter.as_ref(), skip, sure);
+        let mut rest = assist::workflow_steps_of(page, &cfg, &wf, &later, filter.as_ref());
+        // not this page step again
+        rest.retain(|i| !(i.pass == it.pass && i.annotation_id.is_none()));
         let ids: BTreeSet<String> = page.annotations.iter().map(|a| a.id.clone()).collect();
         if let Some(r) = &mut self.review {
             r.session.items.truncate(pos + 1);
             r.session.items.extend(extra);
             r.session.items.extend(rest);
-            if it.pass == Pass::MissingBoxes {
+            if it.pass.draws_missing() {
                 r.session.known = ids;
             }
         }
@@ -797,7 +832,12 @@ impl App {
                 self.mark_inspected(true, false);
                 self.review_next(true);
             }
-            Pass::MissingChars => self.review_next(true),
+            Pass::MissingChars | Pass::MissingRegions | Pass::MissingContainers | Pass::MissingPanels => self.review_next(true),
+            Pass::LinesFromChars => {
+                let n = self.op(|p, cfg, user, now| assist::lines_from_chars(p, None, cfg, user, now)).unwrap_or(0);
+                self.flash(format!("{n} line(s) made from the character boxes"), ctx);
+                self.review_next(true);
+            }
             Pass::CharText => {
                 // an empty character takes its line's reading before it is confirmed
                 let (Some(id), Some(page)) = (it.annotation_id.clone(), self.cur().cloned()) else { return };
@@ -922,6 +962,24 @@ impl App {
     }
 
     /// Keyboard handling while reviewing.
+    /// U: the reviewed label is (no longer) certain for the aspect this step checks.
+    pub fn toggle_unsure(&mut self) {
+        let Some(id) = self.review_target() else { return };
+        let (aspect, what) = self.review_pass().map(confidence_aspect).unwrap_or(("transcription", "reading"));
+        let unsure = self.ann(&id).is_some_and(|a| is_unsure(a, aspect));
+        let v = Some(if unsure { Confidence::High } else { Confidence::Uncertain });
+        self.op(move |p, _, _, _| {
+            if let Some(a) = p.get_mut(&id) {
+                match aspect {
+                    "geometry" => a.confidence.geometry = v,
+                    "reading_order" => a.confidence.reading_order = v,
+                    _ => a.confidence.transcription = v,
+                }
+            }
+        });
+        self.message = Some((if unsure { format!("Certain of the {what} again") } else { format!("Marked not certain of the {what} (Find → model unsure / uncertain lists it)") }, 0.0, false));
+    }
+
     pub fn review_keys(&mut self, ctx: &egui::Context) {
         let sc = |app: &App, a: &str| app.shortcut(ctx, a);
         let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
@@ -966,6 +1024,10 @@ impl App {
         if self.shortcut(ctx, "make_regions") {
             self.make_regions(ctx);
         }
+        // before O (show the others): Shift+O would match it too
+        if self.shortcut(ctx, "outline") {
+            self.apply_outline(ctx);
+        }
         if self.shortcut(ctx, "hide") {
             self.hide_selection(ctx);
         }
@@ -995,6 +1057,9 @@ impl App {
         }
         if sc(self, "review_flag") {
             self.review_flag(ctx);
+        }
+        if sc(self, "review_uncertain") {
+            self.toggle_unsure();
         }
         let drawing = pass.and_then(|p| p.draw_level()).is_some();
         if drawing {

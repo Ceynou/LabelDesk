@@ -76,15 +76,22 @@ the next coarser enabled text level must have children of that level.
 
 ## Reading order
 
-`reading_order` is an integer (from 1) among annotations with the same `parent` **and the same
-level** (panels among panels, balloons among balloons, lines within their balloon or region,
-characters within their line). It is set by people and never derived from position alone (the
-app may *suggest* an order, which a person must confirm). By default the suggestion is made in
-the last review pass of a page, once every box exists (`config.reading.auto_suggest = false`).
+`reading_order` is an integer (from 1) among the annotations with the same `parent`: one
+sequence per parent, whatever their levels (the panels and free balloons of a page, the
+balloons of a panel, the regions and free lines of a balloon, the lines of a region).
+Characters have their own sequence inside their line. A sequence is always whole: numbers
+1..n with no repeats or gaps; a label moved to another parent leaves its old sequence and gets
+a place in the new one. A label's `parent` is the smallest box one level up that holds its
+centre unless a person chose it (`provenance.fields.parent = "manual"`).
+The order is set by people and never derived from position alone: the app *suggests* numbers
+from the layout (`reading.source = "suggested"`), which a person confirms or changes. With
+`config.reading.auto_suggest = false` (the default) a sequence is only suggested once it has a
+number, or in the reading order review steps.
 
 Some text is read outside the sequence and has no `reading_order`: furigana (always), and the
-types listed in `config.reading.unordered_classes` (by default `diegetic`, `sfx`,
-`paratext`).
+outermost label of a type listed in `config.reading.unordered_classes` (by default `diegetic`,
+`sfx`, `paratext`). The labels inside such a label keep their own order (a contents page's
+region is not numbered among the page's labels, but its lines are read in order).
 
 ## Text types and attributes
 
@@ -115,14 +122,15 @@ search and review and carry no meaning for training.
 
 Kept separate on purpose:
 * `recognizability`: `readable` (perfectly readable), `partially_readable`, `ambiguous`,
-  `unreadable`, or the quick two-way answer `not_perfect` (not perfectly readable), which
-  still has to be refined into one of the three before approval.
+  `unreadable`, or the quick two-way answer `not_perfect` (not perfectly readable), a
+  complete answer in itself; it is followed by a second yes/no, `occlusion` (partly hidden by
+  something or not). The finer values may still be given.
 * `quality`: set of `blur`, `noise`, `low_resolution`, `low_contrast`, `compression_artifacts`,
   `clipping`, `halftone_interference`, `artistic_deformation`.
 * `confidence`: the annotator's own certainty (`low`/`medium`/`high`) for `transcription`,
-  `localization`, `reading_order`, `geometry`; `high` reads as *certain*. The quick two-way
-  answer is `high` or `uncertain`, and `uncertain` is refined into `low` or `medium` later.
-  Never merged with model scores.
+  `localization`, `reading_order`, `geometry`; `high` reads as *certain*. Never asked: a
+  label approved without an answer is recorded as `high`; a person marks the aspects they are
+  not certain of as `uncertain` (a complete answer). Never merged with model scores.
 * `occlusion`: `occluded`, optional `kind`, optional `fraction` (0–1); masks in `masks`.
 
 ## Perspective rectification
@@ -217,13 +225,26 @@ Pages carry `completeness` (inspected for missing text, complete, `no_text`) and
   numbers. `reading.mark` is `ambiguous` or `unordered`; `reading.progression` and
   `reading.writing_mode` override the conventions inside a region. Project conventions live in
   `config.reading` (page direction, layout strategy `tiers` / `columns` / `position`); a page's
-  `source.reading_direction` (`rtl` / `ltr`) overrides the page direction.
+  `source.reading_direction` (`rtl` / `ltr`) overrides the page direction, and a page file's
+  `panel_layout` overrides the strategy for its panels (e.g. `columns` for a 4-koma page).
+  `tiers` and `columns` cut the area recursively along clear gaps, rows first or columns first
+  (4-koma strips; neighbouring rows that share their columns stay one block of strips).
 * **Quick-review answers**: `checks.<field>` with `state` `confirmed`, `unknown`,
   `not_applicable` or `inferred` (with its `source`), who and when, and `batch` when decided for
   several annotations at once. Unknown and not-applicable are different answers. Fields:
   geometry, transcription, recognizability, classes, language, direction, mirrored, occlusion,
   quality, char_boxes, reading_order, perspective, confidence. `config.quick` says which are required and whether
   inferred values need individual confirmation. `occlusion.level` is `partial` or `severe`.
+  Language and script flow down without being asked: a text label with no text label above it
+  takes the page's `source.language` (else `config.default_language`) and
+  `config.default_script`, confirmed with the source `page default` / `project default`; the
+  labels inside it inherit it (`inherited from its …`). A value a person set is never replaced.
+  With `config.quick.defaults_answer = false` the defaults are `inferred` instead, and each top
+  label's default must be taken or changed before approval.
+* **Pictures for the models**: `config.picture` (`enabled`, `gray`, `black`, `white`, `gamma`,
+  `threshold`) are levels applied to each picture before a model reads it; the pictures
+  themselves never change. `config.tools` holds the magic wand's settings (`wand_light`,
+  `wand_gap`, `wand_include_line`).
 * Review sessions are personal and local (`.labeldesk/review/<user>.json`): the passes chosen,
   the pages in scope and the position; they are not dataset data.
 

@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::geom::{self, P};
 use crate::ocr::ModelRef;
 
-pub const SCHEMA_VERSION: &str = "1.3.0";
+pub const SCHEMA_VERSION: &str = "1.5.0";
 pub const PROJECT_FORMAT: &str = "labeldesk.comic-ocr.project";
 pub const PAGE_FORMAT: &str = "labeldesk.comic-ocr.page";
 
@@ -1053,8 +1053,23 @@ pub struct PageFile {
     pub inference_runs: Vec<InferenceRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<Conflict>,
+    /// How this page's panels are read, when it differs from the project (`config.reading.strategy`):
+    /// e.g. `columns` for a 4-koma page in an ordinary series.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_layout: Option<OrderStrategy>,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, Value>,
+}
+
+impl OrderStrategy {
+    pub const ALL: [OrderStrategy; 3] = [OrderStrategy::Tiers, OrderStrategy::Columns, OrderStrategy::Position];
+    pub fn name(self) -> &'static str {
+        match self {
+            OrderStrategy::Tiers => "in rows (usual pages)",
+            OrderStrategy::Columns => "in columns (4-koma)",
+            OrderStrategy::Position => "by distance from the start",
+        }
+    }
 }
 
 impl PageFile {
@@ -1069,6 +1084,7 @@ impl PageFile {
             annotations: Vec::new(),
             inference_runs: Vec::new(),
             conflicts: Vec::new(),
+            panel_layout: None,
             unknown: BTreeMap::new(),
         }
     }
@@ -1321,6 +1337,89 @@ pub struct ProjectConfig {
     pub reading: ReadingConventions,
     #[serde(default)]
     pub quick: QuickReviewPolicy,
+    /// What the models see: levels applied to each picture before any model reads it.
+    #[serde(default)]
+    pub picture: PictureLevels,
+    /// Drawing tools.
+    #[serde(default)]
+    pub tools: ToolSettings,
+}
+
+/// Levels applied to a picture before the models read it (the picture itself never changes):
+/// grey, black and white points, gamma, and optionally pure black and white.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PictureLevels {
+    pub enabled: bool,
+    /// Turn colours into grey first.
+    pub gray: bool,
+    /// Everything this dark or darker becomes black (0–254).
+    pub black: u8,
+    /// Everything this light or lighter becomes white (1–255).
+    pub white: u8,
+    /// Midtones: above 1 lightens, below 1 darkens.
+    pub gamma: f32,
+    /// After the levels: pixels below this become black, the rest white (0: off).
+    pub threshold: u8,
+}
+
+impl Default for PictureLevels {
+    fn default() -> Self {
+        PictureLevels { enabled: false, gray: true, black: 40, white: 215, gamma: 1.0, threshold: 0 }
+    }
+}
+
+impl PictureLevels {
+    /// The lookup table for one 0–255 value.
+    pub fn table(&self) -> [u8; 256] {
+        let (b, w) = (self.black.min(254) as f32, (self.white.max(self.black.saturating_add(1))) as f32);
+        let g = self.gamma.clamp(0.1, 10.0);
+        let mut t = [0u8; 256];
+        for (v, out) in t.iter_mut().enumerate() {
+            let x = ((v as f32 - b) / (w - b)).clamp(0.0, 1.0).powf(1.0 / g);
+            let mut y = (x * 255.0).round() as u8;
+            if self.threshold > 0 {
+                y = if y < self.threshold { 0 } else { 255 };
+            }
+            *out = y;
+        }
+        t
+    }
+
+    /// Apply to a picture (nothing when switched off).
+    pub fn apply(&self, img: &mut image::RgbaImage) {
+        if !self.enabled {
+            return;
+        }
+        let t = self.table();
+        for p in img.pixels_mut() {
+            if self.gray || self.threshold > 0 {
+                let l = ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as usize;
+                let v = t[l];
+                p.0 = [v, v, v, p[3]];
+            } else {
+                p.0 = [t[p[0] as usize], t[p[1] as usize], t[p[2] as usize], p[3]];
+            }
+        }
+    }
+}
+
+/// Settings of the drawing tools.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ToolSettings {
+    /// Magic wand: pixels at least this light are "inside" (0–255).
+    pub wand_light: u8,
+    /// Magic wand: gaps in the outline up to this many pixels are closed.
+    pub wand_gap: u8,
+    /// Magic wand: the outline line itself is taken in (the polygon grows over it).
+    pub wand_include_line: bool,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        ToolSettings { wand_light: 150, wand_gap: 2, wand_include_line: true }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1424,6 +1523,15 @@ pub struct QuickReviewPolicy {
     /// Largest tilt (degrees) the "remove tilt" suggestion offers to straighten.
     #[serde(default = "default_straighten")]
     pub straighten_max_deg: f64,
+    /// The project's (or page's) default language and script count as answers: nobody has to
+    /// confirm them before approving. Off: each top label's default is a suggestion that must
+    /// be taken (Y) or changed first.
+    #[serde(default = "default_true")]
+    pub defaults_answer: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_straighten() -> f64 {
@@ -1442,6 +1550,7 @@ impl Default for QuickReviewPolicy {
             low_confidence: 0.85,
             chars: CharPolicy::default(),
             straighten_max_deg: default_straighten(),
+            defaults_answer: true,
         }
     }
 }
@@ -1546,6 +1655,8 @@ impl Default for ProjectConfig {
             annotation_license: String::new(),
             reading: ReadingConventions::default(),
             quick: QuickReviewPolicy::default(),
+            picture: PictureLevels::default(),
+            tools: ToolSettings::default(),
         }
     }
 }

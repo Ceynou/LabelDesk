@@ -257,11 +257,19 @@ fn queues_metrics_and_sessions() {
     let masked: Vec<&Annotation> = steps.iter().filter(|i| i.pass == assist::Pass::Masks).filter_map(|i| s.pages[0].get(i.annotation_id.as_ref().unwrap())).collect();
     assert!(!masked.is_empty() && masked.iter().all(|a| matches!(a.level, Level::Line | Level::Word | Level::Region)), "only text is masked");
     assert!(steps.iter().any(|i| i.pass == assist::Pass::MissingBoxes && i.annotation_id.is_none()), "page steps have no label");
-    // missing boxes at the end move before the reading order
-    let late = assist::Workflow { missing_at_end: true, ..Default::default() };
+    // missing boxes go where the person moves them; the new level steps can be added
+    let mut late = assist::Workflow::default();
+    for _ in 0..12 {
+        late.move_pass(assist::Pass::MissingBoxes, 1);
+    }
+    late.passes.push(assist::Pass::MissingRegions);
     let o = late.order();
-    let k = o.iter().position(|p| *p == assist::Pass::ReadingOrder).unwrap();
-    assert_eq!(o[k - 1], assist::Pass::MissingBoxes);
+    let (m, t) = (o.iter().position(|p| *p == assist::Pass::MissingBoxes).unwrap(), o.iter().position(|p| *p == assist::Pass::Transcription).unwrap());
+    assert!(m > t, "moved after the transcriptions");
+    let (mr, r) = (o.iter().position(|p| *p == assist::Pass::MissingRegions).unwrap(), o.iter().position(|p| *p == assist::Pass::Regions).unwrap());
+    assert!(mr < r, "missing regions come right before the region boxes");
+    let steps2 = assist::workflow_steps(&s.pages[0], &cfg, &late, None);
+    assert!(steps2.iter().any(|i| i.pass == assist::Pass::MissingRegions && i.annotation_id.is_none()), "a page step for drawing regions");
     // a search filter keeps only those labels and leaves out page steps
     let only: BTreeSet<String> = [id.clone()].into_iter().collect();
     let f = assist::page_steps(&s.pages[0], &cfg, &wf.order(), Some(&only), false, false);
@@ -397,7 +405,7 @@ fn keyboard_nudges_grow_shrink_and_move() {
 }
 
 #[test]
-fn coarse_answers_need_refining() {
+fn not_perfectly_readable_asks_if_hidden_and_uncertain_is_an_answer() {
     let (mut s, _d) = sample("coarse");
     let cfg = s.manifest.config.clone();
     let id = find(&s.pages[0], "いらっしゃいませ").id.clone();
@@ -405,8 +413,12 @@ fn coarse_answers_need_refining() {
     s.pages[0].get_mut(&id).unwrap().confidence.transcription = Some(Confidence::Uncertain);
     let a = s.pages[0].get(&id).unwrap().clone();
     let n = assist::needs(&a, &s.pages[0], &cfg);
-    assert!(n.iter().any(|x| x.field == "recognizability" && x.message.contains("not perfectly")));
-    assert!(n.iter().any(|x| x.field == "confidence"));
+    // the second yes/no: partly hidden or not; "not certain" needs nothing more
+    assert!(n.iter().any(|x| x.field == "occlusion"), "{n:?}");
+    assert!(!n.iter().any(|x| x.field == "confidence" || x.field == "recognizability"), "{n:?}");
+    s.pages[0].get_mut(&id).unwrap().occlusion = Some(Occlusion { occluded: false, ..Default::default() });
+    let a = s.pages[0].get(&id).unwrap().clone();
+    assert!(!assist::needs(&a, &s.pages[0], &cfg).iter().any(|x| x.field == "occlusion"));
 }
 
 /// A white page with black strokes (filled rectangles) for the box-fitting tests.
@@ -709,4 +721,371 @@ fn labels_go_into_the_box_that_holds_them_unless_a_person_chose() {
     a.review.notes.push(ReviewNote { kind: NoteKind::Comment, dimension: None, by: "you".into(), at: "now".into(), text: "hi".into(), resolved: None, resolution: String::new() });
     assist::reset_review(a);
     assert!(a.review.state == ReviewState::Draft && a.checks.is_empty() && a.review.notes.len() == 1);
+}
+
+#[test]
+fn one_reading_sequence_per_parent_stays_whole() {
+    let (mut s, _d) = sample("sequence");
+    let cfg = s.manifest.config.clone();
+    let page = &mut s.pages[0];
+    let parent = page.annotations.iter().find(|a| assist::ordered_children(page, &cfg, Some(&a.id)).len() >= 2).unwrap().id.clone();
+    let kids: Vec<String> = assist::ordered_children(page, &cfg, Some(&parent)).iter().map(|a| a.id.clone()).collect();
+    let whole = |page: &PageFile| {
+        let mut n: Vec<u32> = kids.iter().filter_map(|k| page.get(k).unwrap().reading_order).collect();
+        n.sort();
+        n == (1..=kids.len() as u32).collect::<Vec<_>>()
+    };
+    // a repeat, a gap, a missing number, and two levels in the same parent
+    page.get_mut(&kids[0]).unwrap().reading_order = Some(5);
+    page.get_mut(&kids[1]).unwrap().reading_order = Some(5);
+    page.get_mut(&kids[1]).unwrap().level = Level::Line;
+    if kids.len() > 2 {
+        page.get_mut(&kids[2]).unwrap().reading_order = None;
+    }
+    assist::fill_orders(page, &cfg, Direction::Rtl, false);
+    assert!(whole(page), "1..n after filling");
+    assert!(!crate::validate::validate_page(&cfg, page, None).iter().any(|i| i.rule == "reading_order"), "no repeated number");
+    // the order tool: the clicked label first, the others after it as they were
+    let last = kids.last().unwrap().clone();
+    assist::order_first(page, &cfg, std::slice::from_ref(&last));
+    assert_eq!(page.get(&last).unwrap().reading_order, Some(1));
+    assert!(assist::manual_order(page.get(&last).unwrap()));
+    assert!(whole(page));
+    // a label that leaves for another parent leaves the sequence; the rest closes up
+    page.get_mut(&kids[0]).unwrap().parent = None;
+    page.get_mut(&kids[0]).unwrap().reading_order = None;
+    assist::fill_orders(page, &cfg, Direction::Rtl, false);
+    let rest: Vec<u32> = {
+        let mut v: Vec<u32> = kids[1..].iter().filter_map(|k| page.get(k).unwrap().reading_order).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(rest, (1..kids.len() as u32).collect::<Vec<_>>());
+}
+
+#[test]
+fn project_defaults_flow_down_without_being_asked() {
+    let (mut s, _d) = sample("defaults");
+    let cfg = s.manifest.config.clone();
+    assert_eq!((cfg.default_language.as_str(), cfg.default_script.as_str()), ("ja", "Jpan"));
+    let page = &mut s.pages[0];
+    for a in page.annotations.iter_mut() {
+        if let Some(t) = &mut a.transcription {
+            t.language = None;
+            t.script = None;
+        }
+        for f in ["language", "script"] {
+            a.checks.remove(f);
+            a.provenance.fields.remove(f);
+        }
+    }
+    assist::tidy(page, &cfg, Direction::Rtl, "", "you", "now");
+    let line = find(page, "いらっしゃいませ").clone();
+    let t = line.transcription.clone().unwrap();
+    assert_eq!((t.language.as_deref(), t.script.as_deref()), (Some("ja"), Some("Jpan")));
+    let needs = assist::needs(&line, page, &cfg);
+    assert!(!needs.iter().any(|n| n.field == "language" || n.field == "script"), "{needs:?}");
+    // a page in another language: its labels take the page's language
+    let page = &mut s.pages[0];
+    for a in page.annotations.iter_mut() {
+        a.checks.remove("language");
+        a.checks.remove("script");
+        if let Some(t) = &mut a.transcription {
+            t.language = None;
+            t.script = None;
+        }
+    }
+    assist::tidy(page, &cfg, Direction::Rtl, "en", "you", "now");
+    assert_eq!(find(page, "いらっしゃいませ").transcription.as_ref().unwrap().language.as_deref(), Some("en"));
+}
+
+#[test]
+fn levels_make_grey_pictures_black_and_white() {
+    let l = PictureLevels { enabled: true, gray: true, black: 50, white: 200, gamma: 1.0, threshold: 0 };
+    let t = l.table();
+    assert_eq!((t[30], t[50], t[200], t[230]), (0, 0, 255, 255));
+    assert!(t[125] > 100 && t[125] < 155);
+    let mut img = image::RgbaImage::from_pixel(2, 1, image::Rgba([210, 200, 190, 255]));
+    img.put_pixel(1, 0, image::Rgba([60, 40, 40, 255]));
+    let bw = PictureLevels { threshold: 128, ..l };
+    bw.apply(&mut img);
+    assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 255]);
+    assert_eq!(img.get_pixel(1, 0).0, [0, 0, 0, 255]);
+    // switched off: untouched
+    let mut img2 = image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]));
+    PictureLevels::default().apply(&mut img2);
+    assert_eq!(img2.get_pixel(0, 0).0, [10, 20, 30, 255]);
+}
+
+/// Panels of the project `testser` (a 4-koma series) in the order a person gave them: reading
+/// columns first must give that order on every page.
+#[test]
+fn four_koma_panels_are_read_column_by_column() {
+    let pages: &[&[[f64; 4]]] = &[
+        &[[433.3, 60.4, 780.8, 313.8], [432.7, 332.8, 779.0, 587.7], [435.9, 606.1, 779.3, 861.0], [435.1, 881.2, 779.0, 1134.4], [65.3, 58.4, 413.4, 313.7], [0.0, 317.0, 434.6, 883.0], [65.8, 880.4, 412.3, 1132.9]],
+        &[[66.8, 65.6, 776.9, 608.2], [430.7, 608.2, 779.9, 863.7], [429.2, 881.5, 777.8, 1134.1], [62.7, 608.5, 409.0, 861.0], [63.3, 880.1, 408.4, 1134.4]],
+        &[[431.0, 60.4, 776.1, 314.4], [428.3, 333.8, 775.2, 589.6], [60.4, 59.2, 412.5, 315.2], [61.8, 333.2, 409.9, 589.0], [0.0, 590.6, 807.0, 1200.0]],
+        &[[428.0, 59.1, 779.0, 318.8], [433.3, 332.7, 776.1, 588.4], [430.1, 606.7, 775.8, 862.8], [428.0, 880.4, 778.4, 1135.0], [61.8, 58.7, 408.7, 315.2], [61.2, 332.8, 408.1, 588.9], [60.4, 607.3, 409.6, 859.9], [61.2, 879.8, 407.5, 1133.5]],
+        &[[410.0, 0.0, 845.0, 592.4], [61.5, 59.8, 409.6, 314.1], [62.1, 333.2, 409.0, 589.0], [0.0, 589.7, 845.0, 1200.0]],
+        &[[411.3, 0.0, 845.0, 607.6], [431.0, 607.9, 776.1, 861.6], [428.9, 880.7, 777.0, 1133.8], [61.5, 57.4, 408.4, 317.7], [62.1, 332.1, 408.4, 587.8], [61.4, 607.0, 408.5, 860.2], [62.3, 878.6, 407.7, 1134.7]],
+        &[[429.2, 53.8, 775.5, 315.3], [428.3, 332.1, 776.4, 589.0], [60.9, 59.2, 410.7, 314.9], [60.6, 333.4, 407.5, 587.1], [0.0, 588.1, 845.0, 1200.0]],
+        &[[404.4, 66.1, 767.4, 256.2], [406.6, 268.6, 835.0, 518.5], [64.3, 0.0, 394.7, 520.7], [471.4, 535.9, 830.0, 797.4], [66.1, 534.7, 491.6, 797.5], [412.3, 814.0, 831.3, 1181.0], [64.9, 812.2, 401.1, 1116.1]],
+        &[[431.0, 60.6, 776.1, 315.2], [428.3, 332.8, 776.4, 587.1], [61.2, 59.2, 408.7, 314.6], [60.9, 331.8, 409.0, 588.1], [0.0, 584.8, 845.0, 1200.0]],
+        &[[431.0, 61.2, 776.1, 314.9], [430.1, 333.1, 775.8, 589.2], [59.5, 59.5, 408.1, 315.8], [61.2, 332.7, 406.9, 588.4], [0.0, 606.5, 802.1, 1200.0]],
+        &[[428.9, 59.5, 775.8, 320.7], [428.3, 331.8, 775.2, 592.8], [60.8, 59.5, 408.0, 321.1], [55.7, 331.2, 407.8, 592.2], [0.0, 592.1, 845.0, 1200.0]],
+        &[[420.4, 50.8, 768.7, 322.9], [70.3, 51.3, 410.6, 324.1], [73.0, 340.8, 769.0, 574.3], [390.4, 587.0, 835.0, 1181.0], [71.8, 592.5, 394.7, 826.1], [70.9, 843.9, 394.4, 1181.0]],
+        &[[58.8, 2.6, 760.0, 386.4], [62.3, 402.4, 761.2, 599.9], [488.4, 616.7, 761.8, 1117.9], [2.9, 617.9, 482.1, 842.2], [0.0, 856.3, 478.6, 1119.3]],
+        &[[411.7, 0.0, 765.8, 539.8], [0.7, 0.6, 401.8, 289.5], [0.0, 302.6, 402.5, 541.6], [321.3, 560.9, 765.1, 820.0], [320.2, 837.5, 763.9, 1181.0], [0.0, 557.9, 316.4, 1172.1]],
+        &[[383.8, 92.5, 767.2, 371.1], [60.5, 94.9, 376.0, 369.6], [439.4, 388.2, 770.4, 662.4], [60.5, 387.7, 433.7, 664.2], [60.5, 681.0, 771.0, 1117.0]],
+    ];
+    for (k, boxes) in pages.iter().enumerate() {
+        let items: Vec<(String, ([f64; 2], [f64; 2]))> = boxes.iter().enumerate().map(|(i, b)| (format!("{}", i + 1), ([b[0], b[1]], [b[2], b[3]]))).collect();
+        // shuffled, so the answer can't come from the input order
+        let mut shuffled = items.clone();
+        shuffled.reverse();
+        shuffled.rotate_left(k % items.len().max(1));
+        let got = assist::order_blocks_for_test(&shuffled, Direction::Rtl, OrderStrategy::Columns);
+        let want: Vec<String> = (1..=items.len()).map(|i| i.to_string()).collect();
+        assert_eq!(got, want, "page {}", k + 1);
+    }
+    // an ordinary 2×2 page read in rows: right, left, then the next row
+    let grid = vec![("a".to_string(), ([420.0, 50.0], [800.0, 500.0])), ("b".to_string(), ([40.0, 50.0], [400.0, 500.0])), ("c".to_string(), ([420.0, 520.0], [800.0, 1000.0])), ("d".to_string(), ([40.0, 520.0], [400.0, 1000.0]))];
+    assert_eq!(assist::order_blocks_for_test(&grid, Direction::Rtl, OrderStrategy::Tiers), ["a", "b", "c", "d"]);
+    assert_eq!(assist::order_blocks_for_test(&grid, Direction::Rtl, OrderStrategy::Columns), ["a", "c", "b", "d"]);
+}
+
+#[test]
+fn a_slanted_line_is_outlined_along_its_slant() {
+    let (mut s, _d) = sample("slant");
+    let page = &mut s.pages[0];
+    // a line turned 20°, with characters of different widths along it
+    let mk = |id: &str, parent: Option<&str>, level: Level, c: [f64; 2], w: f64, h: f64| {
+        let mut a = Annotation::new(id.into(), level, &page.page_id, Geometry::Box { x: c[0] - w / 2.0, y: c[1] - h / 2.0, w, h, rotation_deg: 20.0 }, "you", "now");
+        a.parent = parent.map(String::from);
+        a.transcription = Some(Transcription { text: "ab".into(), writing_mode: WritingMode::HorizontalTb, direction: Direction::Ltr, ..Default::default() });
+        a
+    };
+    let (dx, dy) = (20f64.to_radians().cos(), 20f64.to_radians().sin());
+    let line = mk("L", None, Level::Line, [300.0, 300.0], 200.0, 40.0);
+    page.annotations.push(line.clone());
+    for (k, (off, w, h)) in [(-60.0, 60.0, 36.0), (10.0, 50.0, 20.0), (70.0, 60.0, 36.0)].iter().enumerate() {
+        page.annotations.push(mk(&format!("c{k}"), Some("L"), Level::Char, [300.0 + off * dx, 300.0 + off * dy], *w, *h));
+    }
+    let g = assist::outline_chars(page, &line, 1.0).expect("an outline");
+    let Geometry::Polygon { points } = g else { panic!("a polygon") };
+    // its edges run along the slant or across it, not level
+    let slanted = points.iter().zip(points.iter().cycle().skip(1)).filter(|(a, b)| geom::dist(**a, **b) > 5.0).all(|(a, b)| {
+        let ang = (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees().rem_euclid(90.0);
+        (ang - 20.0).abs() < 2.0
+    });
+    assert!(slanted, "{points:?}");
+}
+
+#[test]
+fn defaults_need_no_answer_unless_the_setup_asks() {
+    let (mut s, _d) = sample("defaults-setup");
+    let mut cfg = s.manifest.config.clone();
+    let page = &mut s.pages[0];
+    // a line drawn by hand: no transcription yet
+    let a = Annotation::new("hand".into(), Level::Line, &page.page_id, Geometry::Box { x: 5.0, y: 5.0, w: 20.0, h: 80.0, rotation_deg: 0.0 }, "you", "now");
+    page.annotations.push(a);
+    assist::tidy(page, &cfg, Direction::Rtl, "", "you", "now");
+    let a = page.get("hand").unwrap().clone();
+    assert_eq!(a.transcription.as_ref().and_then(|t| t.language.as_deref()), Some("ja"));
+    assert!(!assist::needs(&a, page, &cfg).iter().any(|n| n.field == "language" || n.field == "script"));
+    // the setup asks for defaults to be confirmed: they hold up approval, Y takes them
+    cfg.quick.defaults_answer = false;
+    assist::tidy(page, &cfg, Direction::Rtl, "", "you", "now");
+    let a = page.get("hand").unwrap().clone();
+    let needs = assist::needs(&a, page, &cfg);
+    let lang = needs.iter().find(|n| n.field == "language").expect("asked");
+    assert!(!assist::blocking(std::slice::from_ref(lang), &cfg.quick).is_empty());
+    assert!(matches!(&lang.suggestion, Some((Suggest::Language(Some(l), _), _)) if l == "ja"));
+}
+
+#[test]
+fn passes_run_in_the_order_chosen_and_the_order_can_wait_for_the_end() {
+    let (s, _d) = sample("arranged");
+    let cfg = s.manifest.config.clone();
+    let mut wf = assist::Workflow::default();
+    let std = wf.order();
+    wf.move_pass(assist::Pass::Transcription, -1);
+    let o = wf.order();
+    let (t, r) = (o.iter().position(|p| *p == assist::Pass::Transcription).unwrap(), std.iter().position(|p| *p == assist::Pass::Transcription).unwrap());
+    assert!(t < r, "moved earlier");
+    let steps = assist::workflow_steps(&s.pages[0], &cfg, &wf, None);
+    wf.order_at_end = true;
+    let late = assist::workflow_steps(&s.pages[0], &cfg, &wf, None);
+    assert_eq!(steps.len(), late.len(), "the same steps");
+    let first_order = late.iter().position(|i| i.pass == assist::Pass::ReadingOrder);
+    if let Some(k) = first_order {
+        assert!(late[k..].iter().all(|i| i.pass == assist::Pass::ReadingOrder || i.pass == assist::Pass::Masks), "every order step at the end");
+    }
+}
+
+/// testser page 014, panel 2: two columns starting 2.5 px apart gave the region's outline a
+/// tiny notch at the top.
+#[test]
+fn outlines_have_no_tiny_notches() {
+    let (mut s, _d) = sample("notch");
+    let page = &mut s.pages[0];
+    let bx = |x0: f64, y0: f64, x1: f64, y1: f64| Geometry::Box { x: x0, y: y0, w: x1 - x0, h: y1 - y0, rotation_deg: 0.0 };
+    let region = Annotation::new("R".into(), Level::Region, &page.page_id, bx(719.0, 357.0, 764.0, 474.0), "you", "now");
+    page.annotations.push(region.clone());
+    for (id, g) in [("l1", bx(722.86, 360.37, 739.91, 470.97)), ("l2", bx(744.62, 362.82, 760.37, 397.02))] {
+        let mut l = Annotation::new(id.into(), Level::Line, &page.page_id, g, "you", "now");
+        l.parent = Some("R".into());
+        l.transcription = Some(Transcription { text: "あ".into(), writing_mode: WritingMode::VerticalRl, direction: Direction::Ttb, ..Default::default() });
+        page.annotations.push(l);
+    }
+    let Some(Geometry::Polygon { points }) = assist::outline_lines(page, &region, 3.0) else { panic!("a polygon") };
+    // one top edge for both columns: every step is a real one (more than 2.5 px)
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        assert!(geom::dist(*a, *b) > 2.5, "a tiny step {a:?} → {b:?} in {points:?}");
+    }
+    let top = points.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+    assert_eq!(points.iter().filter(|p| (p[1] - top).abs() < 0.01).count(), 2, "a straight top: {points:?}");
+}
+
+#[test]
+fn lines_come_from_the_character_boxes_of_a_region() {
+    let (mut s, _d) = sample("chars-first");
+    let cfg = s.manifest.config.clone();
+    let page = &mut s.pages[0];
+    let bx = |x: f64, y: f64| Geometry::Box { x, y, w: 20.0, h: 20.0, rotation_deg: 0.0 };
+    let mut region = Annotation::new("R".into(), Level::Region, &page.page_id, Geometry::Box { x: 600.0, y: 900.0, w: 80.0, h: 100.0, rotation_deg: 0.0 }, "you", "now");
+    region.transcription = Some(Transcription { writing_mode: WritingMode::VerticalRl, direction: Direction::Ttb, ..Default::default() });
+    page.annotations.push(region);
+    // two columns: あいう on the right, えお on the left (drawn in any order)
+    for (id, t, x, y) in [("c4", "え", 610.0, 905.0), ("c1", "あ", 650.0, 905.0), ("c3", "う", 650.0, 955.0), ("c5", "お", 610.0, 930.0), ("c2", "い", 650.0, 930.0)] {
+        let mut c = Annotation::new(id.into(), Level::Char, &page.page_id, bx(x, y), "you", "now");
+        c.parent = Some("R".into());
+        c.transcription = Some(Transcription { text: t.into(), ..Default::default() });
+        page.annotations.push(c);
+    }
+    assert_eq!(assist::lines_from_chars(page, None, &cfg, "you", "now"), 2);
+    assist::tidy(page, &cfg, Direction::Rtl, "", "you", "now");
+    let mut lines: Vec<&Annotation> = page.annotations.iter().filter(|a| a.level == Level::Line && a.parent.as_deref() == Some("R")).collect();
+    lines.sort_by_key(|a| a.reading_order);
+    let texts: Vec<&str> = lines.iter().map(|l| l.text()).collect();
+    assert_eq!(texts, ["あいう", "えお"], "right column first");
+    assert!(page.get("c2").unwrap().parent.as_deref() == Some(lines[0].id.as_str()), "characters go into their line");
+}
+
+#[test]
+fn lines_made_again_from_reviewed_characters_replace_the_models_lines() {
+    let (mut s, _d) = sample("chars-remade");
+    let cfg = s.manifest.config.clone();
+    let page = &mut s.pages[0];
+    let bx = |x: f64, y: f64| Geometry::Box { x, y, w: 20.0, h: 20.0, rotation_deg: 0.0 };
+    let region = Annotation::new("R".into(), Level::Region, &page.page_id, Geometry::Box { x: 600.0, y: 900.0, w: 80.0, h: 100.0, rotation_deg: 0.0 }, "you", "now");
+    page.annotations.push(region);
+    // the model grouped both columns into one line
+    let mut line = Annotation::new("L".into(), Level::Line, &page.page_id, Geometry::Box { x: 605.0, y: 902.0, w: 70.0, h: 80.0, rotation_deg: 0.0 }, "model", "then");
+    line.parent = Some("R".into());
+    line.review.state = ReviewState::AiProposed;
+    line.transcription = Some(Transcription { text: "あいうえお".into(), writing_mode: WritingMode::VerticalRl, direction: Direction::Ttb, ..Default::default() });
+    page.annotations.push(line);
+    for (id, t, x, y) in [("c1", "あ", 650.0, 905.0), ("c2", "い", 650.0, 930.0), ("c3", "う", 650.0, 955.0), ("c4", "え", 610.0, 905.0), ("c5", "お", 610.0, 930.0)] {
+        let mut c = Annotation::new(id.into(), Level::Char, &page.page_id, bx(x, y), "you", "now");
+        c.parent = Some("L".into());
+        c.transcription = Some(Transcription { text: t.into(), ..Default::default() });
+        page.annotations.push(c);
+    }
+    // a character fixed in review: "え" was really "ぇ"
+    page.get_mut("c4").unwrap().transcription.as_mut().unwrap().text = "ぇ".into();
+    assert_eq!(assist::lines_from_chars(page, None, &cfg, "you", "now"), 2);
+    assert!(page.get("L").is_none(), "the model's line is gone");
+    assist::tidy(page, &cfg, Direction::Rtl, "", "you", "now");
+    let mut lines: Vec<&Annotation> = page.annotations.iter().filter(|a| a.level == Level::Line && a.parent.as_deref() == Some("R")).collect();
+    lines.sort_by_key(|a| a.reading_order);
+    assert_eq!(lines.iter().map(|l| l.text()).collect::<Vec<_>>(), ["あいう", "ぇお"]);
+    assert!(lines[0].transcription.as_ref().unwrap().alternatives.iter().any(|a| a.text == "あいうえお"), "the old reading is kept as an alternative");
+    // a line a person approved keeps its characters
+    let approved = lines[1].id.clone();
+    page.get_mut(&approved).unwrap().review.state = ReviewState::HumanReviewed;
+    assist::lines_from_chars(page, None, &cfg, "you", "now");
+    assert!(page.get(&approved).is_some());
+    // characters only: the model's lines taken away, characters kept in the region
+    let first = page.annotations.iter().find(|a| a.level == Level::Line && a.parent.as_deref() == Some("R") && a.id != approved).unwrap().id.clone();
+    assert_eq!(assist::dissolve_lines(page, std::slice::from_ref(&first)), 1);
+    assert!(page.get("c1").unwrap().parent.as_deref() == Some("R"));
+}
+
+/// Characters straight in a text region (project Test, page 006, with its lines taken away):
+/// read column by column, right to left, top to bottom; a row of characters left to right;
+/// two digits side by side in a column left first ("21世紀").
+#[test]
+fn lone_characters_are_read_in_columns_or_rows() {
+    let (mut s, _d) = sample("lone-chars");
+    let cfg = s.manifest.config.clone();
+    let page = &mut s.pages[0];
+    let mut region = Annotation::new("R".into(), Level::Region, &page.page_id, Geometry::Box { x: 700.0, y: 780.0, w: 70.0, h: 130.0, rotation_deg: 0.0 }, "you", "now");
+    // an earlier version gave empty regions horizontal writing: not confirmed, so repaired
+    region.transcription = Some(Transcription::default());
+    page.annotations.push(region);
+    let row = Annotation::new("H".into(), Level::Region, &page.page_id, Geometry::Box { x: 440.0, y: 1140.0, w: 70.0, h: 30.0, rotation_deg: 0.0 }, "you", "now");
+    page.annotations.push(row);
+    let chars = [
+        ("R", "こ", 738.0, 793.0, 17.0), ("R", "ん", 737.0, 811.0, 17.0), ("R", "な", 737.0, 830.0, 17.0), ("R", "1", 746.0, 851.0, 6.0), ("R", "2", 736.0, 851.0, 9.0), ("R", "世", 736.0, 869.0, 17.0),
+        ("R", "こ", 711.0, 793.0, 17.0), ("R", "ん", 710.0, 811.0, 17.0), ("R", "現", 708.0, 850.0, 17.0),
+        ("H", "A", 485.0, 1146.0, 10.0), ("H", "T", 447.0, 1146.0, 10.0), ("H", "M", 468.0, 1146.0, 10.0), ("H", "A", 456.0, 1146.0, 10.0),
+    ];
+    for (k, (p, t, x, y, w)) in chars.iter().enumerate() {
+        let mut c = Annotation::new(format!("c{k}"), Level::Char, &page.page_id, Geometry::Box { x: *x, y: *y, w: *w, h: 17.0, rotation_deg: 0.0 }, "you", "now");
+        c.parent = Some(p.to_string());
+        c.transcription = Some(Transcription { text: t.to_string(), ..Default::default() });
+        page.annotations.push(c);
+    }
+    let mut cfg2 = cfg.clone();
+    cfg2.reading.auto_suggest = true;
+    assist::tidy(page, &cfg2, Direction::Rtl, "", "you", "now");
+    let read = |p: &str| {
+        let mut v: Vec<&Annotation> = page.annotations.iter().filter(|a| a.level == Level::Char && a.parent.as_deref() == Some(p)).collect();
+        v.sort_by_key(|a| a.reading_order);
+        v.iter().map(|a| a.text()).collect::<String>()
+    };
+    assert_eq!(read("R"), "こんな21世こん現");
+    assert_eq!(read("H"), "TAMA");
+    assert_eq!(page.get("R").unwrap().transcription.as_ref().unwrap().writing_mode, cfg.default_writing_mode, "the region's writing is the project's again");
+}
+
+/// Project Test, page 032: a slanted column charspot read as ダメだってば (its line set
+/// horizontal), which the layout ordered backwards. The characters keep the order the model read
+/// them in, inside their line and once the line is taken away; a character a person added goes
+/// where the layout puts it.
+#[test]
+fn characters_keep_the_order_the_model_read_them_in() {
+    let (mut s, _d) = sample("model-order");
+    let mut cfg = s.manifest.config.clone();
+    cfg.reading.auto_suggest = true;
+    let page = &mut s.pages[0];
+    let region = Annotation::new("R".into(), Level::Region, &page.page_id, Geometry::Box { x: 80.0, y: 470.0, w: 95.0, h: 130.0, rotation_deg: 0.0 }, "you", "now");
+    page.annotations.push(region);
+    let mut line = Annotation::new("L".into(), Level::Line, &page.page_id, Geometry::Quad { points: [[146.96, 473.12], [168.78, 483.0], [103.87, 597.58], [84.15, 586.0]] }, "model", "then");
+    line.parent = Some("R".into());
+    line.transcription = Some(Transcription { text: "ダメだってば".into(), writing_mode: WritingMode::HorizontalTb, direction: Direction::Ltr, ..Default::default() });
+    page.annotations.push(line);
+    let boxes = [("ダ", 147.0, 476.0), ("メ", 137.0, 497.0), ("だ", 125.0, 514.0), ("っ", 114.0, 540.0), ("て", 100.0, 554.0), ("ば", 89.0, 573.0)];
+    for (k, (t, x, y)) in boxes.iter().enumerate() {
+        let mut c = Annotation::new(format!("c{k}"), Level::Char, &page.page_id, Geometry::Box { x: *x, y: *y, w: 16.0, h: 16.0, rotation_deg: 28.0 }, "model", "then");
+        c.parent = Some("L".into());
+        c.transcription = Some(Transcription { text: t.to_string(), ..Default::default() });
+        c.provenance.origin = Origin::Ai;
+        c.provenance.ai = Some(AiOrigin { run_id: "run-x".into(), prediction: k, model: "charspot".into(), model_version: String::new(), model_revision: String::new(), detection_score: None, recognition_score: None });
+        // numbered backwards by an earlier layout suggestion
+        c.reading_order = Some(6 - k as u32);
+        c.reading = Some(ReadingInfo { source: Some(OrderSource::Suggested), ..Default::default() });
+        page.annotations.push(c);
+    }
+    let read = |page: &PageFile, p: &str| {
+        let mut v: Vec<&Annotation> = page.annotations.iter().filter(|a| a.level == Level::Char && a.parent.as_deref() == Some(p)).collect();
+        v.sort_by_key(|a| a.reading_order);
+        v.iter().map(|a| a.text()).collect::<String>()
+    };
+    assist::tidy(page, &cfg, Direction::Rtl, "", "you", "now");
+    assert_eq!(read(page, "L"), "ダメだってば", "inside the line");
+    assist::dissolve_lines(page, &["L".to_string()]);
+    assist::tidy(page, &cfg, Direction::Rtl, "", "you", "now");
+    assert_eq!(read(page, "R"), "ダメだってば", "once the line is taken away");
 }

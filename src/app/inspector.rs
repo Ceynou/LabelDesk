@@ -543,6 +543,7 @@ impl App {
         });
 
         let (mut hover_parent, mut parent_for_all): (Option<String>, Option<Option<String>>) = (None, None);
+        let mut nudge: Option<i32> = None;
         // the possible parents, told apart: those holding the label first, each with its order,
         // what it holds and its text (or where it is)
         let candidates: Vec<(String, String)> = self
@@ -601,16 +602,38 @@ impl App {
                     }
                 }
             }
-            ui.horizontal(|ui| {
+            // the reading order: a place in its parent's sequence, moved one step at a time
+            let cfg_o = self.cfg();
+            let in_seq = self.cur().is_some_and(|p| crate::assist::in_sequence(p, &a, &cfg_o));
+            let outside_type = self.cur().is_some_and(|p| crate::assist::read_outside(p, &a, &cfg_o));
+            let total = self.cur().map(|p| p.annotations.iter().filter(|x| crate::assist::same_sequence(x, &a) && crate::assist::in_sequence(p, x, &cfg_o)).count()).unwrap_or(0);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Reading order").color(MUTED));
-                let mut has = a.reading_order.is_some();
-                if ui.checkbox(&mut has, "").changed() {
-                    a.reading_order = if has { Some(1) } else { None };
+                if outside_type {
+                    ui.label(RichText::new("read outside the order (its text type)").color(MUTED).size(11.5));
+                } else {
+                    if let (true, Some(r)) = (in_seq, a.reading_order) {
+                        let inside = a.parent.as_deref().and_then(|p| self.ann(p)).map(|p| format!("in its {}", p.level.name().to_lowercase())).unwrap_or_else(|| "on the page".into());
+                        ui.label(format!("{r} of {total} {inside}"));
+                        if ui.small_button("Earlier").on_hover_text("Alt+↑").clicked() {
+                            nudge = Some(-1);
+                        }
+                        if ui.small_button("Later").on_hover_text("Alt+↓").clicked() {
+                            nudge = Some(1);
+                        }
+                    } else if in_seq {
+                        ui.label(RichText::new("not numbered yet").color(MUTED).size(11.5));
+                    }
+                    let mut outside = !in_seq;
+                    if ui.checkbox(&mut outside, "outside the order").on_hover_text("Read outside the sequence (like scattered background text)").changed() {
+                        let r = a.reading.get_or_insert_with(Default::default);
+                        r.mark = if outside { Some(OrderMark::Unordered) } else { None };
+                        if outside {
+                            a.reading_order = None;
+                        }
+                    }
                 }
-                if let Some(r) = &mut a.reading_order {
-                    ui.add(egui::DragValue::new(r).range(1..=999));
-                }
-                if ui.small_button("Order tool").on_hover_text("Click items in reading order on the page").clicked() {
+                if ui.small_button("Order tool").on_hover_text("Click the labels of one parent in reading order on the page").clicked() {
                     self.set_tool(Tool::Order);
                 }
             });
@@ -718,6 +741,10 @@ impl App {
 
         self.write_back(&orig, a);
         self.parent_hover = hover_parent;
+        if let Some(d) = nudge {
+            let id = orig.id.clone();
+            self.op(move |p, _, _, _| crate::assist::nudge_order(p, &id, d));
+        }
         // the same parent for every selected label of that level
         if let Some(parent) = parent_for_all {
             let others: Vec<String> = self.selection.iter().filter(|id| **id != orig.id && self.ann(id).is_some_and(|x| x.level == orig.level)).cloned().collect();
@@ -1048,9 +1075,14 @@ impl App {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.add(egui::Button::new(RichText::new("Read flattened text with AI").color(Color32::WHITE)).fill(Color32::from_rgb(120, 70, 150))).clicked() {
+            let what = match a.level {
+                Level::Region => "Read into lines and characters (AI)",
+                Level::Line | Level::Word => "Read the line and its characters again (AI)",
+                _ => "Read the text again (AI)",
+            };
+            if ui.add(egui::Button::new(RichText::new(what).color(Color32::WHITE)).fill(Color32::from_rgb(120, 70, 150))).on_hover_text("The same as the AI menu's reading: through this flattening").clicked() {
                 self.reread_selected();
-                self.flash("Reading the flattened text in the background…", &ctx);
+                self.flash("Reading in the background, through the flattening…", &ctx);
             }
         });
         ui.label(RichText::new("The original picture and the shape's own outline are never changed.").color(MUTED).size(11.0));
@@ -1069,6 +1101,12 @@ impl App {
         ui.label(RichText::new(&page.page_id).strong());
         ui.label(RichText::new(format!("{} · {} × {} · {}", entry.image, entry.width, entry.height, entry.encoding)).color(MUTED).size(11.5));
         ui.label(RichText::new(format!("sha256 {}", &entry.sha256[..16])).monospace().color(MUTED).size(10.5));
+        ui.horizontal(|ui| {
+            let how = page.panel_layout.unwrap_or(self.cfg().reading.strategy).name();
+            ui.label(RichText::new(format!("Panels read {how}")).color(MUTED).size(11.5));
+            let p = self.page;
+            self.panel_layout_menu(ui, &[p]);
+        });
 
         section(ui, "COMPLETENESS");
         let mut c = page.completeness.clone();

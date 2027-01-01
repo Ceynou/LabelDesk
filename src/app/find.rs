@@ -501,33 +501,40 @@ impl App {
         self.flash("No problems found", ctx);
     }
 
-    /// Read these labels again with the AI model (Ctrl+Shift+R). Readings fill empty
-    /// transcriptions and are added as alternatives otherwise.
+    /// Read these labels again with the AI model (Ctrl+Shift+R), the same way whatever the
+    /// menu: a text region without lines is read into lines and characters, a region with lines
+    /// has each of its lines read again, a line (or word) is read again with its characters
+    /// (charspot), anything else is read on its own. Turned and distorted shapes are flattened
+    /// first, along their own corners.
     pub fn reread(&mut self, ids: &[String]) {
         let page = self.page;
+        let Some(p) = self.cur().cloned() else { return };
+        let charspot = self.cfg().model.reader == Reader::Charspot;
+        let mut blocks = Vec::new();
+        let mut targets: Vec<Annotation> = Vec::new();
         for id in ids {
-            let Some(a) = self.ann(id).cloned() else { continue };
-            if !a.level.is_text() {
-                continue;
+            let Some(a) = p.get(id).cloned() else { continue };
+            if a.level == Level::Region {
+                let lines: Vec<Annotation> = p.annotations.iter().filter(|l| matches!(l.level, Level::Line | Level::Word) && l.parent.as_deref() == Some(a.id.as_str())).cloned().collect();
+                if lines.is_empty() {
+                    blocks.push((a.id.clone(), crate::assist::reading_quad(&a).0));
+                } else {
+                    targets.extend(lines);
+                }
+            } else if a.level.is_text() && !targets.iter().any(|t| t.id == a.id) {
+                targets.push(a);
             }
-            let (quad, size) = match (&a.rectification, a.geometry.corners()) {
-                (Some(r), _) => (r.source, r.target_size),
-                (_, Some(q)) => {
-                    let (w, h) = geom::proposed_size(&q);
-                    (q, [w, h])
-                }
-                _ => {
-                    let (lo, hi) = a.geometry.bounds();
-                    let q = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
-                    let (w, h) = geom::proposed_size(&q);
-                    (q, [w, h])
-                }
-            };
+        }
+        if !blocks.is_empty() {
+            self.ai_job(page, ai::JobKind::ReadBlocks { blocks });
+        }
+        for a in targets {
+            let (quad, size, flatten) = crate::assist::reading_quad(&a);
             // charspot reads a line together with its character boxes, so both are redone
-            let kind = if self.cfg().model.reader == Reader::Charspot && matches!(a.level, Level::Line | Level::Word) {
-                ai::JobKind::Characters { annotation_id: a.id, quad, target_size: size, rectified: true }
+            let kind = if charspot && matches!(a.level, Level::Line | Level::Word) {
+                ai::JobKind::Characters { annotation_id: a.id, quad, target_size: size, rectified: flatten }
             } else {
-                ai::JobKind::Recognize { annotation_id: a.id, quad, target_size: size, rectified: true }
+                ai::JobKind::Recognize { annotation_id: a.id, quad, target_size: size, rectified: flatten }
             };
             self.ai_job(page, kind);
         }
@@ -581,20 +588,14 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{} page(s) selected", sel.len())).strong());
-            if ui.small_button("Mark inspected").clicked() {
-                for &i in &sel {
-                    self.op_on(i, |p, _, user, now| {
-                        p.completeness.inspected = true;
-                        p.completeness.complete = true;
-                        p.completeness.checked = Some(Stamp { by: user.into(), at: now.into() });
-                    });
-                }
+            if ui.small_button("Mark complete").on_hover_text("Pages with problems to fix stay as they are").clicked() {
+                self.mark_pages_complete(&sel, ctx);
             }
-            if ui.small_button("Run AI").clicked() {
-                for &i in &sel {
-                    self.ai_job(i, ai::JobKind::Page);
-                }
-                self.flash(format!("AI queued for {} page(s)", sel.len()), ctx);
+            if ui.small_button("Pre-annotate").on_hover_text("Runs the pipeline (AI → Pipeline…) on these pages").clicked() {
+                self.pre_annotate(&sel, ctx);
+            }
+            if ui.small_button("Delete from the project…").clicked() {
+                self.dialogs.remove_pages = sel.iter().filter_map(|&i| self.pages().get(i).map(|p| p.page_id.clone())).collect();
             }
             if ui.small_button("Suggest reading order").clicked() {
                 for &i in &sel {

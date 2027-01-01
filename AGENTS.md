@@ -31,6 +31,7 @@ cargo run -- --screenshot shots/review.png  # renders ~120 frames, saves a PNG, 
 | `src/textcheck.rs` | the optional text check (ModernBERT manga characters): the model card's normalization with each character's origin, its own ONNX Runtime session (int64 inputs), doubtful characters and suggestions |
 | `src/hfget.rs` | downloading a model into the Hugging Face cache layout (blobs by SHA-256, snapshot links, `refs/main`) |
 | `src/masks.rs` | instance mask buffers: brush, fill, lasso, flood fill, paste, crop, content-addressed PNGs |
+| `src/wand.rs` | the magic wand: a balloon's polygon from one click (flood fill of the light area, gaps closed, outer edge traced and simplified) |
 | `src/app/mask_edit.rs`, `src/app/model_masks.rs` | the Mask tool (text labels only, painted on a virtual picture of the label alone), its floating bar and the Mask tab; page models in the background: Hayai M or L proposing the chosen classes, BiRefNet's text masks on a picture of the text boxes alone (`zoo::text_only`) |
 | `src/engine.rs`, `src/ncnn.rs` | one `Engine` over ONNX Runtime or ncnn (Vulkan GPU / CPU); ncnn's C API loaded at run time |
 | `src/runtime.rs` | data folder, pinned official downloads (ONNX Runtime, ncnn, pnnx) with SHA-256, probing libraries in a child process, cached file hashes |
@@ -56,6 +57,10 @@ cargo run -- --screenshot shots/review.png  # renders ~120 frames, saves a PNG, 
 - **Proposals are never ground truth.** Anything from a model or a heuristic carries
   `provenance.origin` `ai`/`heuristic` and review state `ai_proposed` until a person accepts it.
   Resizing a proposal keeps it a proposal.
+- **Every change ends in `assist::tidy`** (called by `App::commit` / `op` / `op_on`, AI results
+  and on opening a project): parents by containment, whole reading sequences (one per parent,
+  1..n), defaults flowing down. Code that adds or moves labels should not number them itself;
+  `assist::insert_after` places a label right after another.
 - **Edits go through `review::on_edit`** (via `App::commit` / `App::op` / `App::op_on`), which bumps
   the revision, records field states and invalidates approvals. Do not mutate pages outside
   these paths in the UI.
@@ -69,8 +74,10 @@ cargo run -- --screenshot shots/review.png  # renders ~120 frames, saves a PNG, 
 
 ## Adding things
 
-- **A shortcut**: add it to `ACTIONS` in `app.rs` (it then appears in the shortcut editor) and
-  check it with `App::shortcut`. Longer combinations must be checked before shorter ones
+- **A shortcut**: add it to `ACTIONS` in `app.rs` (it then appears in the shortcut editor). For
+  a menu action, also list it in `RUN_ACTIONS` and handle it in `App::run_action`: its key then
+  works everywhere and menus show it with `App::action_item`. Otherwise check it with
+  `App::shortcut`. Longer combinations must be checked before shorter ones
   (Ctrl+Shift+R before Ctrl+R).
 - **A review pass**: add a `Pass` variant (name, hint, `per_page`, `edits_shapes`), its items in
   `assist::pass_items` / done test in `pass_checked`, its Enter behaviour in

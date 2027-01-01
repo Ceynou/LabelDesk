@@ -75,6 +75,9 @@ pub enum Tool {
     /// Drag an area: a panel of that area minus the panels it touches; a click on a box then
     /// takes that box out of the selected panel.
     PanelCut,
+    /// Click inside a balloon: its outline (the white area inside its black line) becomes a
+    /// polygon label.
+    Wand,
 }
 
 /// Which name tags are drawn on the page.
@@ -96,6 +99,15 @@ pub enum ShowChars {
     SelectedLine,
 }
 
+/// How a box is split: along the writing (rows for horizontal text, columns for vertical, the
+/// long side otherwise), or into rows or columns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SplitAxis {
+    Auto,
+    Rows,
+    Columns,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Text,
@@ -115,7 +127,7 @@ pub enum PageFilter {
 }
 
 /// Actions that can have a keyboard shortcut.
-pub const ACTIONS: [(&str, &str, &str); 51] = [
+pub const ACTIONS: &[(&str, &str, &str)] = &[
     ("review_mode", "Enter or leave Review Mode", "F6"),
     ("review_approve", "Review: approve and next", "Enter"),
     ("review_next", "Review: next annotation", "ArrowDown"),
@@ -127,6 +139,7 @@ pub const ACTIONS: [(&str, &str, &str); 51] = [
     ("review_view", "Review: focus / context view", "Space"),
     ("review_page", "Review: whole page view", "P"),
     ("review_flag", "Review: flag for more work", "F"),
+    ("review_uncertain", "Review: not certain (or certain again) of what this step checks", "U"),
     ("review_chars", "Review: propose / accept character boxes", "C"),
     ("review_geometry", "Review: edit the shape", "G"),
     ("review_meta", "Review: all fields", "M"),
@@ -167,6 +180,56 @@ pub const ACTIONS: [(&str, &str, &str); 51] = [
     ("next_problem", "Next label with a problem", "F8"),
     ("find", "Find labels", "Ctrl+F"),
     ("sheet", "Transcription sheet: audit every line of the page at once", "F7"),
+    ("outline", "Outline what a region (or line) holds with a polygon", "Shift+O"),
+    ("tool_wand", "Magic wand: a balloon's outline from one click", "J"),
+    ("levels_view", "Show the pictures as the models see them (levels)", "Shift+L"),
+    // no key by default: bind any of them in Help → Keyboard shortcuts
+    ("split_3", "Split the selection into 3", ""),
+    ("split_4", "Split the selection into 4", ""),
+    ("split_rows", "Split the selection into 2 rows", ""),
+    ("split_columns", "Split the selection into 2 columns", ""),
+    ("fit_page", "Fit every line and character box of this page", ""),
+    ("reset_review", "Reset the review of the selection", ""),
+    ("reset_review_inside", "Reset the review of the selection and what is inside", ""),
+    ("link_lines", "Link the selected lines as one text (no box)", ""),
+    ("unlink_lines", "Unlink the selected lines", ""),
+    ("find_ruby", "Find ruby (furigana) beside the lines (selected regions, else the page)", ""),
+    ("to_box", "Convert the selection to boxes", ""),
+    ("to_quad", "Convert the selection to quadrilaterals", ""),
+    ("to_polygon", "Convert the selection to polygons", ""),
+    ("convert_quads_page", "Convert rectangular quadrilaterals to boxes (page)", ""),
+    ("straighten_page", "Straighten nearly level boxes (page)", ""),
+    ("read_regions", "Read text regions into lines and characters (selected, else the page)", ""),
+    ("second_reading", "Second reading of this page's lines", ""),
+    ("text_check", "Check the text of this page", ""),
+    ("masks_selection", "Text masks of the selection", ""),
+    ("pre_annotate_todo", "Pre-annotate every page without labels", ""),
+    ("suggest_order", "Suggest the reading order of this page (keeps a person's order)", ""),
+    ("not_complete", "Mark this page as not complete", ""),
+    ("review_page_now", "Review this page", ""),
+    ("delete_page", "Delete this page from the project…", ""),
+    ("copy_text", "Copy the selection's text", ""),
+    ("select_inside", "Select what is inside the selection", ""),
+    ("select_parent", "Select the parent of the selection", ""),
+    ("open_proposals", "List AI proposals not yet accepted or rejected", ""),
+    ("check_project", "Check the project for problems", ""),
+    ("project_settings", "Project settings…", ""),
+    ("pipeline", "Pipeline (what pre-annotation runs)…", ""),
+    ("models", "Models…", ""),
+    ("release", "Create a dataset release…", ""),
+    ("order_numbers", "Show or hide the reading order numbers", ""),
+    ("panels_columns", "Read this page's panels in columns (4-koma)", ""),
+    ("lines_from_chars", "Make lines from the character boxes (selected regions, else the page)", ""),
+    ("panels_rows", "Read this page's panels in rows", ""),
+    ("zoom_in", "Zoom in", ""),
+    ("zoom_out", "Zoom out", ""),
+];
+
+/// The actions run by [`App::run_action`]: those whose shortcut is handled in one place.
+pub const RUN_ACTIONS: &[&str] = &[
+    "outline", "levels_view", "split_3", "split_4", "split_rows", "split_columns", "fit_page", "reset_review", "reset_review_inside", "link_lines", "unlink_lines", "find_ruby", "to_box", "to_quad", "to_polygon", "convert_quads_page",
+    "straighten_page", "read_regions", "second_reading", "text_check", "masks_selection", "pre_annotate_todo", "suggest_order", "not_complete", "review_page_now", "delete_page", "copy_text", "select_inside", "select_parent", "open_proposals",
+    "check_project", "project_settings", "pipeline", "models", "release", "order_numbers", "zoom_in", "zoom_out", "panels_columns", "panels_rows", "lines_from_chars",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -336,6 +399,8 @@ pub struct Dialogs {
     pub welcome: bool,
     pub progress: bool,
     pub migrate_types: bool,
+    /// Pages waiting for "take out of the project" to be confirmed.
+    pub remove_pages: Vec<String>,
 }
 
 pub struct App {
@@ -361,6 +426,8 @@ pub struct App {
     pub tab: Tab,
     pub layers: BTreeMap<Level, bool>,
     pub show_order: bool,
+    /// The page is drawn as the models see it (Project settings → Picture levels).
+    pub show_levels: bool,
     pub labels: ShowLabels,
     pub chars: ShowChars,
     /// Edge handles on quadrilaterals and polygons (boxes always have them).
@@ -407,6 +474,8 @@ pub struct App {
     pub metrics: crate::assist::Metrics,
     issues_dirty: bool,
     pub order_next: u32,
+    /// the labels clicked so far with the order tool, in order (one parent's sequence)
+    pub order_clicked: Vec<String>,
     pub order_parent: Option<Option<String>>,
     pub link_relation: Option<String>,
     pub text_sel: Option<(usize, usize)>,
@@ -510,6 +579,7 @@ impl App {
             tab: Tab::Text,
             layers,
             show_order: true,
+            show_levels: false,
             labels: ShowLabels::Auto,
             chars: ShowChars::Auto,
             edge_handles: true,
@@ -544,6 +614,7 @@ impl App {
             metrics: Default::default(),
             issues_dirty: true,
             order_next: 1,
+            order_clicked: Vec::new(),
             order_parent: None,
             link_relation: None,
             text_sel: None,
@@ -613,6 +684,21 @@ impl App {
         }
         let recovery = s.pending_recovery();
         let root = s.root.clone();
+        let mut s = s;
+        // pages saved by earlier versions: parents by containment, whole reading sequences and
+        // the defaults flowing down (saved with the next save; nothing a person set changes)
+        let cfg = s.manifest.config.clone();
+        let user = self.user();
+        let now = util::now();
+        for i in 0..s.pages.len() {
+            let (dir, lang) = s.entry(&s.pages[i].page_id).map(|e| (crate::assist::page_direction(Some(&e.source), &cfg), e.source.language.clone())).unwrap_or((cfg.reading.page_direction, String::new()));
+            let before = s.pages[i].clone();
+            crate::assist::tidy(&mut s.pages[i], &cfg, dir, &lang, &user, &now);
+            if s.pages[i] != before {
+                let id = s.pages[i].page_id.clone();
+                s.dirty.insert(id);
+            }
+        }
         self.store = Some(s);
         self.page = 0;
         self.images.clear();
@@ -693,6 +779,51 @@ impl App {
         self.rebaseline();
     }
 
+    /// Take pages out of the project (their files move to `.labeldesk/removed/`). Clears undo:
+    /// it can't be undone from the app.
+    pub fn remove_pages(&mut self, ids: &[String], ctx: &egui::Context) {
+        self.commit();
+        let user = self.user();
+        if let Some(s) = self.store.as_mut() {
+            if let Err(e) = s.save_all(&user) {
+                self.error(format!("Could not save before removing: {e}"));
+                return;
+            }
+        }
+        let cur = self.cur_id();
+        let mut removed = 0;
+        let mut folder = None;
+        for id in ids {
+            let r = self.store.as_mut().map(|s| s.remove_page(id));
+            match r {
+                Some(Ok(d)) => {
+                    removed += 1;
+                    folder = d.parent().map(|p| p.to_path_buf());
+                    self.thumbs.remove(id);
+                    self.images.remove(id);
+                    self.textures.remove(id);
+                    self.text_masks.remove(id);
+                }
+                Some(Err(e)) => self.error(format!("Could not remove the page: {e}")),
+                None => {}
+            }
+        }
+        let n = self.pages().len();
+        self.page = cur.and_then(|c| self.store.as_ref().and_then(|s| s.index_of(&c))).unwrap_or(self.page.min(n.saturating_sub(1)));
+        self.page_sel.clear();
+        self.selection.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.view.fitted = true;
+        self.review = None;
+        self.rebaseline();
+        self.issues_dirty = true;
+        if removed > 0 {
+            let at = folder.map(|f| f.display().to_string()).unwrap_or_default();
+            self.flash(format!("{removed} page(s) taken out of the project; their files are kept in {at}"), ctx);
+        }
+    }
+
     pub fn page_image(&mut self, id: &str) -> Option<Arc<image::RgbaImage>> {
         if let Some(i) = self.images.get(id) {
             return Some(i.clone());
@@ -734,10 +865,30 @@ impl App {
     }
 
     pub fn page_texture(&mut self, ctx: &egui::Context, id: &str) -> Option<TextureHandle> {
-        if let Some(t) = self.textures.get(id) {
+        // "as the models see it": the project's levels applied (switched on for the view)
+        let levels = self.show_levels.then(|| {
+            let mut l = self.cfg().picture;
+            l.enabled = true;
+            l
+        });
+        let key = match &levels {
+            Some(l) => format!("levels:{id}:{l:?}"),
+            None => id.to_string(),
+        };
+        if let Some(t) = self.textures.get(&key) {
             return Some(t.clone());
         }
         let img = self.page_image(id)?;
+        let img = match levels {
+            Some(l) => {
+                self.textures.retain(|k, _| !k.starts_with("levels:"));
+                let mut im = (*img).clone();
+                l.apply(&mut im);
+                Arc::new(im)
+            }
+            None => img,
+        };
+        let id = key.as_str();
         let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
         let t = ctx.load_texture(format!("page-{id}"), ci, TextureOptions::LINEAR);
         self.textures.insert(id.into(), t.clone());
@@ -756,7 +907,10 @@ impl App {
         let user = self.user();
         let now = util::now();
         let Some(store) = self.store.as_mut() else { return };
-        let policy = store.manifest.config.review.clone();
+        let cfg = store.manifest.config.clone();
+        let policy = cfg.review.clone();
+        let dir = store.pages.get(self.page).map(|p| crate::assist::page_direction(store.entry(&p.page_id).map(|e| &e.source), &cfg)).unwrap_or(cfg.reading.page_direction);
+        let lang = store.pages.get(self.page).and_then(|p| store.entry(&p.page_id)).map(|e| e.source.language.clone()).unwrap_or_default();
         let Some(page) = store.pages.get_mut(self.page) else { return };
         if page.page_id != base.page_id || *page == base {
             return;
@@ -781,8 +935,7 @@ impl App {
             page.completeness.complete = false;
         }
         // what a parent now says flows down to what nobody set by hand
-        crate::assist::fix_parents(page);
-        crate::assist::inherit(page, &user, &now);
+        crate::assist::tidy(page, &cfg, dir, &lang, &user, &now);
         let id = page.page_id.clone();
         let snapshot = page.clone();
         store.dirty.insert(id);
@@ -798,6 +951,12 @@ impl App {
         }
     }
 
+    /// The current page's reading direction (its own setting, else the project's).
+    pub fn cur_dir(&self) -> Direction {
+        let cfg = self.cfg();
+        crate::assist::page_direction(self.cur_id().and_then(|id| self.store.as_ref().and_then(|s| s.entry(&id))).map(|e| &e.source), &cfg)
+    }
+
     /// Run an explicit operation (approve, AI, merge…) as one undo step without counting it as a content edit.
     pub fn op<R>(&mut self, f: impl FnOnce(&mut PageFile, &ProjectConfig, &str, &str) -> R) -> Option<R> {
         self.commit();
@@ -806,8 +965,9 @@ impl App {
         let cfg = self.cfg();
         let before = self.cur()?.clone();
         let r = f(self.cur_mut()?, &cfg, &user, &now);
-        crate::assist::fix_parents(self.cur_mut()?);
-        crate::assist::inherit(self.cur_mut()?, &user, &now);
+        let dir = self.cur_dir();
+        let lang = self.cur_id().and_then(|id| self.store.as_ref().and_then(|s| s.entry(&id)).map(|e| e.source.language.clone())).unwrap_or_default();
+        crate::assist::tidy(self.cur_mut()?, &cfg, dir, &lang, &user, &now);
         let after = self.cur()?.clone();
         if after != before {
             self.undo.push(before);
@@ -831,11 +991,12 @@ impl App {
         let now = util::now();
         let cfg = self.cfg();
         let s = self.store.as_mut()?;
+        let dir = s.pages.get(idx).map(|p| crate::assist::page_direction(s.entry(&p.page_id).map(|e| &e.source), &cfg)).unwrap_or(cfg.reading.page_direction);
+        let lang = s.pages.get(idx).and_then(|p| s.entry(&p.page_id)).map(|e| e.source.language.clone()).unwrap_or_default();
         let page = s.pages.get_mut(idx)?;
         let before = page.clone();
         let r = f(page, &cfg, &user, &now);
-        crate::assist::fix_parents(page);
-        crate::assist::inherit(page, &user, &now);
+        crate::assist::tidy(page, &cfg, dir, &lang, &user, &now);
         if *page != before {
             s.dirty.insert(before.page_id.clone());
             self.undo.push(before);
@@ -1023,8 +1184,15 @@ impl App {
                         self.show_text_mask = true;
                     }
                     let res = ai::apply_run(&mut s.pages[i], run, &cfg);
-                    crate::assist::fix_parents(&mut s.pages[i]);
-                    crate::assist::inherit(&mut s.pages[i], &self_user, &util::now());
+                    // characters only: the lines charspot grouped are taken away, their
+                    // characters stay in their regions until lines are made from them
+                    if !self.settings.pipeline.model_lines {
+                        let lines: Vec<String> = s.pages[i].inference_runs.last().map(|r| r.predictions.iter().filter(|p| p.level == Some(Level::Line) && p.parent_id.is_some() && p.status == PredictionStatus::Proposed).filter_map(|p| p.annotation_id.clone()).collect()).unwrap_or_default();
+                        crate::assist::dissolve_lines(&mut s.pages[i], &lines);
+                    }
+                    let dir = crate::assist::page_direction(s.entry(&page_id).map(|e| &e.source), &cfg);
+                    let lang = s.entry(&page_id).map(|e| e.source.language.clone()).unwrap_or_default();
+                    crate::assist::tidy(&mut s.pages[i], &cfg, dir, &lang, &self_user, &util::now());
                     if let Some(img) = &fit_img {
                         let added: Vec<String> = s.pages[i].inference_runs.last().map(|r| r.predictions.iter().filter(|p| p.status == PredictionStatus::Proposed && matches!(p.level, Some(Level::Char) | Some(Level::Line))).filter_map(|p| p.annotation_id.clone()).collect()).unwrap_or_default();
                         let n = crate::assist::fit_labels(&mut s.pages[i], img, &added);
@@ -1087,6 +1255,7 @@ impl App {
             user,
             zoo,
             reader,
+            levels: s.manifest.config.picture,
         });
     }
 
@@ -1109,10 +1278,7 @@ impl App {
             .iter()
             .filter(|a| a.level == Level::Region && only.is_none_or(|o| o.contains(&a.id)))
             .filter(|a| !page.annotations.iter().any(|l| matches!(l.level, Level::Line | Level::Word) && l.parent.as_deref() == Some(a.id.as_str())))
-            .map(|a| {
-                let (lo, hi) = a.geometry.bounds();
-                (a.id.clone(), [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]])
-            })
+            .map(|a| (a.id.clone(), crate::assist::reading_quad(a).0))
             .collect();
         if blocks.is_empty() {
             self.error("No text region without lines to read here. Find text blocks first (AI → Find text blocks), or select a region.");
@@ -1133,42 +1299,16 @@ impl App {
         }
         let page = self.page;
         for a in &lines {
-            let (quad, size) = match (&a.rectification, a.geometry.corners()) {
-                (Some(r), _) => (r.source, r.target_size),
-                (_, Some(q)) => {
-                    let (w, h) = geom::proposed_size(&q);
-                    (q, [w, h])
-                }
-                _ => {
-                    let (lo, hi) = a.geometry.bounds();
-                    let q = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
-                    let (w, h) = geom::proposed_size(&q);
-                    (q, [w, h])
-                }
-            };
-            let axis = matches!(a.geometry, Geometry::Box { rotation_deg, .. } if rotation_deg.abs() < 0.01) && a.rectification.is_none();
-            self.ai_job(page, ai::JobKind::Characters { annotation_id: a.id.clone(), quad, target_size: size, rectified: !axis });
+            let (quad, size, flatten) = crate::assist::reading_quad(a);
+            self.ai_job(page, ai::JobKind::Characters { annotation_id: a.id.clone(), quad, target_size: size, rectified: flatten });
         }
         self.flash(format!("Finding the characters of {} line(s) with charspot", lines.len()), ctx);
     }
 
+    /// Read the selection again with the AI model (see [`App::reread`]).
     pub fn reread_selected(&mut self) {
-        let Some(a) = self.primary().cloned() else { return };
-        let (quad, size) = match (&a.rectification, a.geometry.corners()) {
-            (Some(r), _) => (r.source, r.target_size),
-            (_, Some(q)) => {
-                let (w, h) = geom::proposed_size(&q);
-                (q, [w, h])
-            }
-            _ => {
-                let (lo, hi) = a.geometry.bounds();
-                let q = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
-                let (w, h) = geom::proposed_size(&q);
-                (q, [w, h])
-            }
-        };
-        let page = self.page;
-        self.ai_job(page, ai::JobKind::Recognize { annotation_id: a.id, quad, target_size: size, rectified: true });
+        let ids = self.selection.clone();
+        self.reread(&ids);
     }
 
     // ------------------------------------------------------------ editing actions
@@ -1348,77 +1488,172 @@ impl App {
         });
     }
 
+    /// Read these pages' panels with another layout (`None`: the project's), their panel order
+    /// suggested again from it (one undo step per page).
+    pub fn set_panel_layout(&mut self, pages: &[usize], layout: Option<OrderStrategy>, ctx: &egui::Context) {
+        let cfg = self.cfg();
+        let mut n = 0;
+        for &i in pages {
+            let dir = self.pages().get(i).map(|p| crate::assist::page_direction(self.store.as_ref().and_then(|s| s.entry(&p.page_id)).map(|e| &e.source), &cfg)).unwrap_or(cfg.reading.page_direction);
+            n += self.op_on(i, move |p, cfg, _, _| crate::assist::relayout_panels(p, cfg, dir, layout)).unwrap_or(0);
+        }
+        let how = layout.unwrap_or(cfg.reading.strategy).name();
+        self.flash(format!("Panels of {} page(s) read {how}; {n} number(s) suggested again (Ctrl+Z undoes)", pages.len()), ctx);
+    }
+
+    /// Mark pages inspected and complete, except those with problems to fix first.
+    pub fn mark_pages_complete(&mut self, pages: &[usize], ctx: &egui::Context) {
+        let cfg = self.cfg();
+        let (mut done, mut blocked) = (0, 0);
+        for &i in pages {
+            let errors = self.pages().get(i).map(|p| crate::validate::validate_page(&cfg, p, None).iter().filter(|x| x.severity == Severity::Error).count()).unwrap_or(0);
+            if errors > 0 {
+                blocked += 1;
+                continue;
+            }
+            self.op_on(i, |p, _, user, now| {
+                p.completeness.inspected = true;
+                p.completeness.complete = true;
+                p.completeness.checked = Some(Stamp { by: user.into(), at: now.into() });
+            });
+            done += 1;
+        }
+        if blocked > 0 {
+            self.error(format!("{done} page(s) marked complete; {blocked} still have problems to fix first (View → Highlight problems)"));
+        } else {
+            self.flash(format!("{done} page(s) marked complete"), ctx);
+        }
+    }
+
     pub fn split_selection(&mut self, ctx: &egui::Context) {
+        self.split_into(2, SplitAxis::Auto, ctx);
+    }
+
+    /// Split the selected box into `n` parts (one undo step). Text splits into lines: rows for
+    /// horizontal writing, columns for vertical (the first part of the text goes to the part
+    /// read first); other labels across their long side, unless `axis` says rows or columns.
+    /// The cuts move to the emptiest place in the ink near their even spacing.
+    pub fn split_into(&mut self, n: usize, axis: SplitAxis, ctx: &egui::Context) {
+        let n = n.clamp(2, 40);
         let Some(a) = self.primary().cloned() else { return };
         let Some(q) = a.geometry.corners() else {
             self.error("Split works on boxes and quadrilaterals.");
             return;
         };
+        let q = if geom::quad_order_ok(&q) { q } else { geom::order_quad(q) };
         let wlen = (geom::dist(q[0], q[1]) + geom::dist(q[3], q[2])) / 2.0;
         let hlen = (geom::dist(q[0], q[3]) + geom::dist(q[1], q[2])) / 2.0;
-        let mid = |a: P, b: P| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-        let left_right = |q: [P; 4]| {
-            let (m0, m1) = (mid(q[0], q[1]), mid(q[3], q[2]));
-            ([q[0], m0, m1, q[3]], [m0, q[1], q[2], m1])
-        };
-        let top_bottom = |q: [P; 4]| {
-            let (m0, m1) = (mid(q[0], q[3]), mid(q[1], q[2]));
-            ([q[0], q[1], m1, m0], [m0, m1, q[2], q[3]])
-        };
-        // text splits into lines: rows for horizontal writing, columns for vertical (the first
-        // part of the text goes to the column read first); other labels across their long side
         let mode = a.transcription.as_ref().filter(|_| a.level != Level::Char).map(|t| t.writing_mode);
-        let (qa, qb) = match mode {
-            Some(WritingMode::HorizontalTb) => top_bottom(q),
-            Some(WritingMode::VerticalRl) => {
-                let (l, r) = left_right(q);
-                (r, l)
-            }
-            Some(WritingMode::VerticalLr) => left_right(q),
-            _ if wlen >= hlen => left_right(q),
-            _ => top_bottom(q),
+        // columns: cut across the width; reversed: the rightmost part is read first
+        let (columns, reversed) = match axis {
+            SplitAxis::Rows => (false, false),
+            SplitAxis::Columns => (true, mode == Some(WritingMode::VerticalRl)),
+            SplitAxis::Auto => match mode {
+                Some(WritingMode::HorizontalTb) => (false, false),
+                Some(WritingMode::VerticalRl) => (true, true),
+                Some(WritingMode::VerticalLr) => (true, false),
+                _ => (wlen >= hlen, false),
+            },
         };
+        // even cuts, each moved to the emptiest place in the ink within a third of a part
+        let mut cuts: Vec<f64> = (1..n).map(|k| k as f64 / n as f64).collect();
+        let page_id = a.page_id.clone();
+        if let Some(img) = self.page_image(&page_id) {
+            let (w, h) = geom::proposed_size(&q);
+            if let Some(flat) = geom::warp_quad(&img, &q, w.min(1600), h.min(1600)) {
+                let (fw, fh) = flat.dimensions();
+                let len = if columns { fw } else { fh } as usize;
+                let mut ink = vec![0u32; len];
+                for (x, y, px) in flat.enumerate_pixels() {
+                    let l = (px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000;
+                    if l < 128 {
+                        ink[if columns { x } else { y } as usize] += 1;
+                    }
+                }
+                let part = len as f64 / n as f64;
+                for c in cuts.iter_mut() {
+                    let ideal = *c * len as f64;
+                    let r = (part / 3.0).max(1.0);
+                    let (lo, hi) = (((ideal - r).max(1.0)) as usize, ((ideal + r) as usize).min(len.saturating_sub(1)));
+                    if lo < hi {
+                        // least ink; ties go to the place nearest the even cut
+                        if let Some(best) = (lo..=hi).min_by(|&i, &j| ink[i].cmp(&ink[j]).then(((i as f64 - ideal).abs()).total_cmp(&(j as f64 - ideal).abs()))) {
+                            *c = best as f64 / len as f64;
+                        }
+                    }
+                }
+            }
+        }
+        let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let ts: Vec<f64> = std::iter::once(0.0).chain(cuts).chain(std::iter::once(1.0)).collect();
+        let mut parts: Vec<[P; 4]> = ts
+            .windows(2)
+            .map(|t| {
+                if columns {
+                    [lerp(q[0], q[1], t[0]), lerp(q[0], q[1], t[1]), lerp(q[3], q[2], t[1]), lerp(q[3], q[2], t[0])]
+                } else {
+                    [lerp(q[0], q[3], t[0]), lerp(q[1], q[2], t[0]), lerp(q[1], q[2], t[1]), lerp(q[0], q[3], t[1])]
+                }
+            })
+            .collect();
+        if reversed {
+            parts.reverse();
+        }
+        // the text in reading order: its own lines when there are as many, else evenly
         let text = a.text().to_string();
-        let (ta, tb) = match text.split_once('\n') {
-            Some((x, y)) => (x.to_string(), y.to_string()),
-            None => {
+        let texts: Vec<String> = {
+            let lines: Vec<&str> = text.split('\n').collect();
+            if lines.len() == n {
+                lines.into_iter().map(|s| s.to_string()).collect()
+            } else {
                 use unicode_segmentation::UnicodeSegmentation;
-                let g: Vec<&str> = text.graphemes(true).collect();
-                let h = g.len() / 2;
-                (g[..h].concat(), g[h..].concat())
+                let g: Vec<&str> = text.graphemes(true).filter(|g| *g != "\n").collect();
+                (0..n).map(|k| g[k * g.len() / n..(k + 1) * g.len() / n].concat()).collect()
             }
         };
-        let new_id = util::new_id("a");
         let id = a.id.clone();
-        // one undo step: the first half keeps the identity (an edit), the second half is new
-        self.op(|page, cfg, user, now| {
+        let new_ids: Vec<String> = (1..n).map(|_| util::new_id("a")).collect();
+        let shape = |p: [P; 4]| crate::assist::quad_to_box(&Geometry::Quad { points: p }).unwrap_or(Geometry::Quad { points: p });
+        let ids2 = new_ids.clone();
+        // one undo step: the first part keeps the identity (an edit), the others are new
+        self.op(move |page, cfg, user, now| {
             if let Some(x) = page.get_mut(&id) {
                 let old = x.clone();
-                x.geometry = crate::assist::quad_to_box(&Geometry::Quad { points: qa }).unwrap_or(Geometry::Quad { points: qa });
+                x.geometry = shape(parts[0]);
                 if let Some(t) = &mut x.transcription {
-                    t.text = ta;
+                    t.text = texts[0].clone();
                     t.spans.clear();
                 }
                 review::on_edit(&old, x, &cfg.review, user, now);
             }
-            let mut b = a.clone();
-            b.id = new_id.clone();
-            b.geometry = crate::assist::quad_to_box(&Geometry::Quad { points: qb }).unwrap_or(Geometry::Quad { points: qb });
-            if let Some(t) = &mut b.transcription {
-                t.text = tb;
-                t.spans.clear();
+            let mut prev = id.clone();
+            for (k, nid) in ids2.iter().enumerate() {
+                let mut b = a.clone();
+                b.id = nid.clone();
+                b.geometry = shape(parts[k + 1]);
+                if let Some(t) = &mut b.transcription {
+                    t.text = texts[k + 1].clone();
+                    t.spans.clear();
+                }
+                b.created = Stamp { by: user.into(), at: now.into() };
+                b.modified = b.created.clone();
+                b.revision = 1;
+                b.review = Review::default();
+                b.reading_order = None;
+                b.masks.clear();
+                b.provenance.fields.insert("geometry".into(), FieldState::Manual);
+                b.relations.push(Relation { kind: "split_from".into(), target: a.id.clone() });
+                page.annotations.push(b);
+                // read right after the part before it
+                crate::assist::insert_after(page, &prev, nid);
+                prev = nid.clone();
             }
-            b.created = Stamp { by: user.into(), at: now.into() };
-            b.modified = b.created.clone();
-            b.revision = 1;
-            b.review = Review::default();
-            b.reading_order = a.reading_order.map(|r| r + 1);
-            b.provenance.fields.insert("geometry".into(), FieldState::Manual);
-            b.relations.push(Relation { kind: "split_from".into(), target: a.id.clone() });
-            page.annotations.push(b);
         });
-        self.selection = vec![id, new_id];
-        self.flash("Split in two; check both halves", ctx);
+        let mut sel = vec![self.selection.first().cloned().unwrap_or_default()];
+        sel.extend(new_ids);
+        self.selection = sel;
+        let what = if columns { "columns" } else { "rows" };
+        self.flash(format!("Split into {n} {what}, cut where the ink is thinnest; check each part"), ctx);
     }
 
     pub fn merge_selection(&mut self, ctx: &egui::Context) {
@@ -1597,6 +1832,17 @@ impl App {
         if self.shortcut(ctx, "inspected") {
             self.mark_inspected(true, false);
         }
+        // every other action with a key (those with Shift first: plain keys match them too)
+        let mut extra: Vec<(&str, usize)> = RUN_ACTIONS.iter().map(|id| (*id, self.settings.shortcut(id).matches('+').count())).collect();
+        extra.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (id, _) in extra {
+            if self.shortcut(ctx, id) {
+                self.run_action(id, ctx);
+            }
+        }
+        if self.shortcut(ctx, "tool_wand") {
+            self.set_tool(Tool::Wand);
+        }
         let tools = [
             ("tool_select", Tool::Select),
             ("tool_pan", Tool::Pan),
@@ -1657,6 +1903,7 @@ impl App {
             self.drag = Drag::None;
             self.order_parent = None;
             self.order_next = 1;
+            self.order_clicked.clear();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
             if self.draft.is_empty() {
@@ -1671,6 +1918,106 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
             let layers = self.layers.clone();
             self.selection = self.cur().map(|p| p.annotations.iter().filter(|a| layers.get(&a.level).copied().unwrap_or(true)).map(|a| a.id.clone()).collect()).unwrap_or_default();
+        }
+    }
+
+    /// Run one of [`RUN_ACTIONS`] (from its shortcut or a menu).
+    pub fn run_action(&mut self, id: &str, ctx: &egui::Context) {
+        let sel = self.selection.clone();
+        let regions: Vec<String> = sel.iter().filter(|i| self.ann(i).is_some_and(|a| a.level == Level::Region)).cloned().collect();
+        match id {
+            "outline" => {
+                if !self.apply_outline(ctx) {
+                    self.flash("Nothing to outline: select a text region with lines of different lengths (or a line with its characters)", ctx);
+                }
+            }
+            "levels_view" => {
+                self.show_levels = !self.show_levels;
+                self.textures.retain(|k, _| !k.starts_with("levels:"));
+            }
+            "split_3" => self.split_into(3, SplitAxis::Auto, ctx),
+            "split_4" => self.split_into(4, SplitAxis::Auto, ctx),
+            "split_rows" => self.split_into(2, SplitAxis::Rows, ctx),
+            "split_columns" => self.split_into(2, SplitAxis::Columns, ctx),
+            "fit_page" => self.fit_page_boxes(ctx),
+            "reset_review" => self.reset_review_selection(false, ctx),
+            "reset_review_inside" => self.reset_review_selection(true, ctx),
+            "link_lines" => {
+                let n = self.op(move |p, _, _, _| crate::assist::link_lines(p, &sel)).unwrap_or(0);
+                self.flash(format!("{} labels linked as one text (Ctrl+Z undoes)", n + 1), ctx);
+            }
+            "unlink_lines" => {
+                self.op(move |p, _, _, _| crate::assist::unlink_lines(p, &sel));
+            }
+            "find_ruby" => self.find_ruby((!regions.is_empty()).then_some(regions), ctx),
+            "to_box" => self.convert_selection(ctx, "box"),
+            "to_quad" => self.convert_selection(ctx, "quad"),
+            "to_polygon" => self.convert_selection(ctx, "polygon"),
+            "convert_quads_page" => self.convert_quads(ctx, true),
+            "straighten_page" => self.straighten_selection(ctx, true),
+            "read_regions" => {
+                let p = self.page;
+                self.ai_read_blocks(p, (!regions.is_empty()).then_some(regions.as_slice()), ctx);
+            }
+            "second_reading" => self.second_reading_page(ctx),
+            "text_check" => self.text_check_page(ctx),
+            "masks_selection" => self.masks_from_model(Some(sel), ctx),
+            "pre_annotate_todo" => self.pre_annotate_todo(ctx),
+            "suggest_order" => {
+                let dir = self.cur_dir();
+                let n = self.op(move |p, cfg, _, _| crate::assist::apply_order(p, cfg, dir)).unwrap_or(0);
+                self.flash(format!("{n} reading order number(s) suggested from the layout"), ctx);
+            }
+            "not_complete" => {
+                self.op(|p, _, _, _| p.completeness.complete = false);
+            }
+            "review_page_now" => self.start_review(review_mode::Scope::ThisPage),
+            "delete_page" => self.dialogs.remove_pages = self.cur_id().into_iter().collect(),
+            "copy_text" => {
+                let text: Vec<String> = sel.iter().filter_map(|i| self.ann(i)).map(|a| a.text().to_string()).filter(|t| !t.is_empty()).collect();
+                ctx.copy_text(text.join("\n"));
+                self.flash(format!("Copied the text of {} label(s)", text.len()), ctx);
+            }
+            "select_inside" => {
+                let kids: Vec<String> = self.cur().map(|p| p.annotations.iter().filter(|a| a.parent.as_ref().is_some_and(|x| sel.contains(x))).map(|a| a.id.clone()).collect()).unwrap_or_default();
+                if !kids.is_empty() {
+                    self.selection = kids;
+                }
+            }
+            "select_parent" => {
+                let mut parents: Vec<String> = sel.iter().filter_map(|i| self.ann(i).and_then(|a| a.parent.clone())).collect();
+                parents.dedup();
+                if !parents.is_empty() {
+                    self.selection = parents;
+                }
+            }
+            "open_proposals" => self.list_open_proposals(),
+            "check_project" => self.dialogs.validation = true,
+            "project_settings" => self.dialogs.settings = Some(self.cfg()),
+            "pipeline" => self.pipeline.open = true,
+            "models" => self.models_ui.open = true,
+            "release" => self.dialogs.release = Some(Default::default()),
+            "order_numbers" => self.show_order = !self.show_order,
+            "lines_from_chars" => {
+                let only = (!regions.is_empty()).then_some(regions);
+                let n = self.op(move |p, cfg, user, now| crate::assist::lines_from_chars(p, only.as_deref(), cfg, user, now)).unwrap_or(0);
+                if n == 0 {
+                    self.flash("No character boxes outside lines in the text regions", ctx);
+                } else {
+                    self.flash(format!("{n} line(s) made from the character boxes; check them (Ctrl+Z undoes)"), ctx);
+                }
+            }
+            "panels_columns" => {
+                let p = self.page;
+                self.set_panel_layout(&[p], Some(OrderStrategy::Columns), ctx);
+            }
+            "panels_rows" => {
+                let p = self.page;
+                self.set_panel_layout(&[p], Some(OrderStrategy::Tiers), ctx);
+            }
+            "zoom_in" => self.zoom_by(1.25, None),
+            "zoom_out" => self.zoom_by(0.8, None),
+            _ => {}
         }
     }
 
@@ -1692,6 +2039,7 @@ impl App {
             self.tool = t;
             self.order_parent = None;
             self.order_next = 1;
+            self.order_clicked.clear();
         }
     }
 

@@ -190,6 +190,48 @@ impl Store {
         self.manifest.pages.iter().find(|p| p.id == id)
     }
 
+    /// Take a page out of the project. Nothing is destroyed: its annotation file, its mask
+    /// pictures and (when it was copied into the project) its picture move to
+    /// `.labeldesk/removed/<page>-<time>/`. Returns that folder.
+    pub fn remove_page(&mut self, id: &str) -> Result<PathBuf, String> {
+        let i = self.index_of(id).ok_or_else(|| format!("unknown page {id}"))?;
+        let entry = self.entry(id).cloned().ok_or_else(|| format!("unknown page {id}"))?;
+        let stamp = now().replace([':', '.'], "-");
+        let dest = self.root.join(".labeldesk").join("removed").join(format!("{id}-{stamp}"));
+        std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        let mut files: Vec<PathBuf> = vec![self.page_path(id)];
+        for a in &self.pages[i].annotations {
+            for m in &a.masks {
+                files.push(self.root.join(&m.path));
+            }
+        }
+        // the picture only when it lives inside the project's images folder
+        let img = self.image_path(&entry);
+        if img.starts_with(self.root.join("images")) {
+            files.push(img);
+        }
+        if let Ok(rd) = std::fs::read_dir(self.root.join("masks")) {
+            files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{id}-")))));
+        }
+        for f in files.into_iter().filter(|f| f.exists()) {
+            let name = f.strip_prefix(&self.root).map(|r| r.to_string_lossy().replace(['/', '\\'], "__")).unwrap_or_else(|_| f.file_name().unwrap_or_default().to_string_lossy().to_string());
+            let to = dest.join(name);
+            if std::fs::rename(&f, &to).is_err() {
+                std::fs::copy(&f, &to).map_err(|e| format!("{}: {e}", f.display()))?;
+                let _ = std::fs::remove_file(&f);
+            }
+        }
+        let _ = std::fs::write(dest.join("page-entry.json"), to_json(&entry));
+        self.manifest.pages.retain(|p| p.id != id);
+        self.pages.remove(i);
+        self.saved.remove(id);
+        self.disk_hash.remove(id);
+        self.dirty.remove(id);
+        self.manifest_dirty = true;
+        self.save_manifest()?;
+        Ok(dest)
+    }
+
     pub fn is_dirty(&self) -> bool {
         !self.dirty.is_empty() || self.manifest_dirty
     }

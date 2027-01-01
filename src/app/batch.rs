@@ -20,7 +20,7 @@ impl App {
     }
 
     /// Apply one decision to all selected annotations, recorded as a batch check (undoable, in history).
-    fn batch<F: Fn(&mut Annotation, &str, &str)>(&mut self, field: &'static str, f: F) -> usize {
+    pub(super) fn batch<F: Fn(&mut Annotation, &str, &str)>(&mut self, field: &'static str, f: F) -> usize {
         let ids = self.selection.clone();
         self.commit();
         let n = self
@@ -375,7 +375,6 @@ impl App {
     }
 
     pub(super) fn reading_settings(ui: &mut Ui, cfg: &mut ProjectConfig) {
-        ui.heading("Reading conventions");
         ui.horizontal(|ui| {
             ui.label("Panels and balloons read");
             ui.selectable_value(&mut cfg.reading.page_direction, Direction::Rtl, "right to left (manga)");
@@ -387,7 +386,7 @@ impl App {
             ui.selectable_value(&mut cfg.reading.strategy, OrderStrategy::Columns, "columns (4-koma)");
             ui.selectable_value(&mut cfg.reading.strategy, OrderStrategy::Position, "distance from start");
         });
-        ui.checkbox(&mut cfg.reading.auto_suggest, "Suggest reading order as soon as annotations are added (otherwise in the last review pass, once the page is complete)");
+        ui.checkbox(&mut cfg.reading.auto_suggest, "Suggest a reading order for every parent as soon as labels are added (otherwise only where an order was started, and in the order review steps)");
         ui.horizontal_wrapped(|ui| {
             ui.label("Read outside the reading order:");
             let classes: Vec<(String, String)> = cfg.text_classes.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
@@ -403,10 +402,11 @@ impl App {
             }
             ui.label(RichText::new("(furigana always)").color(MUTED).size(11.0));
         });
-        ui.label(RichText::new("Order is suggested inside each parent (page, panel, balloon, region, line) among labels of the same level; unordered types are left out.").color(MUTED).size(11.0));
-        ui.label(RichText::new("Text writing mode and direction defaults are under Text classes and defaults. Pages override the direction in Page → Source (reading direction); regions can override it too.").color(MUTED).size(11.0));
-        ui.separator();
-        ui.heading("Quick review");
+        ui.label(RichText::new("One reading sequence per parent (the page, a panel, a balloon, a region), whatever the levels inside it; characters keep their own order in their line. Numbers always run 1, 2, 3… without gaps or repeats; unordered types and furigana are left out.").color(MUTED).size(11.0));
+        ui.label(RichText::new("Text writing mode and direction defaults are under Text types and defaults. Pages override the direction in Page → Source (reading direction); regions can override it too.").color(MUTED).size(11.0));
+    }
+
+    pub(super) fn quick_settings(ui: &mut Ui, cfg: &mut ProjectConfig) {
         ui.label("Fields every applicable annotation must have answered:");
         ui.horizontal_wrapped(|ui| {
             for (f, name) in QUICK_FIELDS {
@@ -463,6 +463,45 @@ impl App {
         let s = self.cur().and_then(|p| crate::assist::fit_label(p, &img, &a));
         self.tighten_cache = Some((a.id.clone(), a.geometry.clone(), s.clone()));
         s
+    }
+
+    /// The polygon that would outline what the label holds: a region's lines, a line's
+    /// character boxes (when they differ in length or size). For the reviewed label in a box
+    /// step, else the one selected label.
+    pub fn outline_suggestion(&self) -> Option<(String, Geometry)> {
+        self.outline_for(false)
+    }
+
+    /// The outline of the reviewed or selected label; `again`: also for a polygon already (to
+    /// redo an outline made before), when the new one differs.
+    pub fn outline_for(&self, again: bool) -> Option<(String, Geometry)> {
+        let id = match self.review_pass() {
+            Some(p) if p.edits_shapes() => self.review_target(),
+            Some(_) => None,
+            None if self.selection.len() == 1 => self.selection.first().cloned(),
+            None => None,
+        }?;
+        let page = self.cur()?;
+        let a = page.get(&id)?;
+        let g = match a.level {
+            _ if !again && matches!(a.geometry, Geometry::Polygon { .. }) => None,
+            Level::Region => assist::outline_lines(page, a, 3.0),
+            Level::Line | Level::Word => assist::outline_chars(page, a, 1.0),
+            _ => None,
+        }?;
+        (g != a.geometry).then_some((id, g))
+    }
+
+    /// Take the outline suggestion (one undo step).
+    pub fn apply_outline(&mut self, ctx: &egui::Context) -> bool {
+        let Some((id, g)) = self.outline_for(true) else { return false };
+        self.op(move |p, _, _, _| {
+            if let Some(x) = p.get_mut(&id) {
+                x.geometry = g;
+            }
+        });
+        self.flash("The shape now outlines what it holds (Ctrl+Z undoes)", ctx);
+        true
     }
 
     /// Fit the selected shapes to their ink, growing or shrinking them (one undo step).

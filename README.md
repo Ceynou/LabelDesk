@@ -286,7 +286,52 @@ newest), the project's pin follows, and a message says so; each run records whic
 7. **Review → Track this project with Git** to commit each page when its review is complete.
 8. **File → Create dataset release…** to export a dataset.
 
-All shortcuts are listed (and can be changed) in **Help → Keyboard shortcuts**.
+All shortcuts are listed (and can be changed) in **Help → Keyboard shortcuts**: every action of
+the menus is there, with a search field; ✕ leaves an action without a key, and a key used twice
+is shown in orange. **Right-click** a label for what can be done with it (read it again, fit,
+split into rows or columns, group, link, text type, level, shape, review, order from it…), the
+empty page for the page (pre-annotate, review, order, mark complete, delete from the project),
+and a page in the page list to open, review, pre-annotate, mark or delete it (with several pages
+picked, on all of them). A deleted page's files are kept in `.labeldesk/removed/` in the project
+folder.
+
+**Project settings** (File → Project settings…) are split into sections with a search field
+and a "Go to" row; **presets** save the settings on this computer and load them into any
+project. The section "This computer" gathers your name, autosave, Review Mode options and the
+buttons for shortcuts, the pipeline and the models.
+
+**Picture levels** (Project settings): grey, black and white points, midtones and an optional
+pure black-and-white threshold, applied to each picture before any model (and the magic wand)
+reads it; the pictures themselves never change. The settings show a before/after preview, and
+**Shift+L** (or right-click the page) shows the page as the models see it.
+
+**Magic wand** (**J**): click inside a balloon and its outline (the light area closed by its
+dark line, small gaps closed) becomes a polygon label, a balloon unless a panel or region is
+the level chosen on the left. Project settings → Tools sets how light counts as inside and how
+wide a gap is closed.
+
+**Splitting**: S splits a box in two along its writing (rows for horizontal text, columns for
+vertical); right-click → Split, or Edit → Split into…, makes 3, 4 or any number of rows or
+columns. The cuts go to the thinnest ink near even spacing, the text is shared out in reading
+order, and the parts are read one after the other.
+
+**Panels of 4-koma pages**: Project settings → Reading order sets how panels are read: in rows
+(usual pages), in columns (4-koma strips, right column first), or by distance. The page is cut
+along clear gaps, rows first or columns first, then each part the other way, so a wide panel
+above a block of strips is read first and the strips column by column. A single page can differ:
+right-click the page (or a page in the list, or the Page tab) → **Panels read…**, which also
+suggests that page's panel order again from the layout chosen.
+
+**The pipeline** (AI → Pipeline…) can also run steps without a model on each page, in the order
+you arrange them, right after the reading or at the end: group nearby lines into text regions,
+fit every box to the ink, find ruby, propose character boxes, straighten nearly level boxes,
+turn rectangular quadrilaterals into boxes, and outline regions or lines with polygons.
+
+**Reading with the AI** is the same from every menu and key (Ctrl+Shift+R, the Flatten tab's
+button): a text region without lines is read into lines and characters, a region with lines has
+its lines read again, and a line is read again with its characters. Turned and distorted shapes
+(quadrilaterals, turned boxes, or a flattening) are flattened along their own corners first, and
+what is found is mapped back through the same perspective.
 
 ### Review passes
 
@@ -315,17 +360,63 @@ accepts. An order step only appears where there are at least two labels to put i
 read outside the order, like titles & publishing by default, doesn't count).
 
 **What is asked, level by level** (Review setup → Advanced): for transcription, legibility, text
-type, language, script, writing direction and your confidence, tick the levels (balloon, region,
+type, language, script, writing direction, reading order, partly hidden, mirrored, picture
+quality, perspective and your confidence, tick the levels (panel, text container, text region,
 line, word, character) where it is asked and whether it must be answered before approval; a
 question with no level ticked is never asked (e.g. the script but not the language, or your
 confidence for every character). These settings belong to the project.
 
+**Your review setup**: in the setup (F6), the steps that run are listed in order: **+ Add a
+step** brings in any other (missing line, text region, text container, panel or character
+boxes, each character box's shape, character transcriptions, confidence…), ✕ takes one out,
+↑ ↓ move them, and each step that visits labels can take every label, only those not approved
+yet, or only AI proposals. A missing-box step
+placed late sends what you draw there through the earlier steps it missed. Also choose when the
+reading order is checked (right after each level, or all at the end of the page), what
+may hold up "Right & next" (whether the default language and script count as answers, whether
+values passed down must be confirmed one by one), how large the reviewed box is, and what each
+level is asked. **Save this setup** under a name and pick it again later (saved on this
+computer; the last one used stays chosen).
+
+**Characters first**: a review can start from the characters: text regions, then their
+character boxes (missing character boxes, each character box's shape and text), then the step
+**Lines from the character boxes**, which makes each region's columns (or rows) of characters
+into lines with their text in order; the line steps come after. The lines the model made and
+nobody approved are replaced (their reading stays as an alternative when it differs); lines a
+person approved keep their characters. To start without the model's lines at all, untick "keep
+the lines charspot makes" in AI → Pipeline…: only its character boxes are kept, in their text
+regions. The same is in the right-click menu of a region, Edit, and the pipeline.
+
+**Only the level under review** is drawn (Review setup: "Show only the level being reviewed"):
+a step about regions shows only regions (grouping lines into regions also shows the lines still
+outside any region), a line step shows lines and that line's characters. O shows the others.
+
+**Defaults**: with "Default language and script count as answers" on (the default), nobody
+presses Y for them: every label, even one drawn by hand without text yet, gets them from the
+page or the project, and only what you change differs. Off, each top label's default waits for
+Y (or a change) before it can be approved.
+
+**Legibility and confidence are yes/no**: "perfectly readable" or not, and if not, "partly
+hidden by something" or not (the finer answers stay available but are never required). Every
+label counts as **certain** unless you say otherwise: **U** marks the reviewed label as not
+certain of what the step checks (the reading, the shape or the order) and back. The Confidence
+pass is optional.
+
+**Text regions** show a violet dashed outline when their lines have different lengths:
+**Shift+O** turns the box into that polygon (lines with characters of different sizes too). A
+slanted region or line is outlined along its slant, and ends a few pixels apart are lined up
+(no tiny notches). Shift+O on a shape already outlined makes its outline again (after its lines
+changed).
+
 The optional **Character transcriptions** pass checks each character's text, with its
 line's reading at that place one click away (**L** takes it; Enter takes it when the character is empty; a character that differs from its line is shown in red).
 
-**What flows down**: a label's text type, and its language, script and writing direction once
-confirmed, are taken on by the labels inside it (lines, words, characters) unless set on them
-by hand: a region confirmed as English makes its lines and their characters English.
+**What flows down**: project → page → panel → balloon → region → line → character. The project's
+default language and script (or the page's own language, Page → Source) are given to the top
+text labels already confirmed, so nobody presses Y for them; the labels inside take them on, and
+a label's text type and confirmed writing direction flow down the same way. Anything set on a
+label by hand stays: a region changed to English makes its lines and their characters English.
+A script the text clearly contradicts is still reported.
 
 **Which label is inside which**: a label goes into the smallest box of the level above that holds
 its centre, kept up to date as you draw, move, delete or regroup (a line you draw inside a region
@@ -335,9 +426,21 @@ whether it **stands alone** on purpose. In the side panel, **Structure → Insid
 possible parents with their level, number, size and text (the one holding the label first, hover
 one to outline it on the page); choosing one there applies to every selected label of that level.
 
-**Reading order tool** (outside Review Mode): click a label and the page shows only its parent
-and the labels beside it; click them all in order before another parent's (a click on something
-inside one of them counts as that label; Esc stops).
+**Reading order**: one sequence per parent, whatever the levels inside it (a page's panels and
+free balloons, a panel's balloons, a balloon's regions and free lines, a region's lines);
+characters keep their own order in their line. Numbers always run 1, 2, 3… with no repeats or
+gaps: a new label gets a place in its parent's order, a label that moves to another parent
+leaves the old order (which closes up), and a split part is read right after the part it came
+from. Types read outside the order (titles & publishing, sound effects, in-world text by
+default) leave out only their outermost label: the lines inside a title region are still read
+in order. Projects saved by earlier versions are repaired this way when opened.
+
+**Reading order tool** (O, or right-click a label → Order the labels beside this one): click a
+label and the page shows only its parent and the labels beside it. Each click gives the next
+number; the labels not clicked yet follow as they were, so the order is never left half done.
+Click the last one again to take it back; finish one parent before another (a click on
+something inside one of them counts as that label; Esc stops). In the side panel a label shows
+"n of N in its balloon" with Earlier / Later (Alt+↑/↓) and "outside the order".
 
 **Starting over**: Edit → **Reset the review of the selection** (or **…and what is inside**)
 puts the selected labels back to unreviewed, keeping their notes.
@@ -354,14 +457,15 @@ sideways.
 | Pass | What you do |
 |---|---|
 | Line boxes | Check every line box; Shift/Ctrl+arrows grow/shrink a side, Alt+arrows move, Ctrl+T fits it to the ink (grow or shrink) |
-| Missing boxes | Draw lines that are still missing — now, or at the end of the page (new boxes then get the passes they missed) |
+| Missing line / text region / text container / panel / character boxes | Draw what is still missing at that level, wherever you put the step (new boxes then get the earlier steps they missed) |
 | Re-read lines | Read all line boxes again with the AI model once their shapes are right |
 | Transcriptions | Check each reading side by side, against the model, or blind |
-| Character boxes | Propose, resize (stays a proposal) and accept the boxes of each line |
+| Character boxes of each line | One step per line: propose its character boxes, resize them (they stay proposals), accept them together |
+| Each character box's shape (optional) | One step per character box: check its shape on its own |
 | Text regions | Accept suggested groups or group the selection with Ctrl+G |
 | Text containers / Panels | Check, draw, and group balloons, captions, signs and panels |
 | Legibility / Text type | One answer per text region, passed on to its lines |
-| Confidence | Certain or uncertain, per line (or the levels you choose, characters included) |
+| Confidence (optional) | Mark what you are not certain of; everything else counts as certain |
 | Approve each label | Whatever the other passes left open, then the label is approved (marked as reviewed by you: what counts as checked data for progress, releases and Git); labels with nothing open can be approved all at once |
 | Reading order | A sub-step of each level (see above); a parent with fewer than two labels to order gets no step |
 

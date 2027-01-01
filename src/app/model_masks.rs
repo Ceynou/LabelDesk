@@ -275,6 +275,7 @@ impl App {
         self.model_masks.busy += 1;
         self.model_masks.cancel.store(false, Ordering::SeqCst);
         let (tx, progress, cancel, repaint) = (self.model_masks.tx.clone(), self.model_masks.progress.clone(), self.model_masks.cancel.clone(), ctx.clone());
+        let levels = self.cfg().picture;
         *progress.lock().unwrap() = "Loading the model…".into();
         std::thread::spawn(move || {
             for (k, (pid, path, sha)) in pages.into_iter().enumerate() {
@@ -284,7 +285,13 @@ impl App {
                 if n > 1 {
                     *progress.lock().unwrap() = format!("Page {} of {n}…", k + 1);
                 }
-                let result = crate::util::open_image(&path).map(|i| i.to_rgba8()).and_then(|img| work(&img, &sha, k));
+                let result = crate::util::open_image(&path)
+                    .map(|i| {
+                        let mut img = i.to_rgba8();
+                        levels.apply(&mut img);
+                        img
+                    })
+                    .and_then(|img| work(&img, &sha, k));
                 let failed = result.is_err();
                 let _ = tx.send(Batch { page_id: pid, result, id });
                 repaint.request_repaint();
